@@ -30,6 +30,37 @@ if(EXISTS "${OLDDOG_SYSROOT}/system/bin/linker")
         -DEXPECT_FILE=${CMAKE_CURRENT_SOURCE_DIR}/android/${name}.expected
         -P ${CMAKE_CURRENT_SOURCE_DIR}/run_android.cmake)
   endforeach()
+
+  # Our own programs built against the sysroot's bionic (Android's softfp
+  # armeabi-v7a ABI), installed inside the guest root so the linker finds them.
+  find_program(OLDDOG_ANDROID_CLANG NAMES clang clang-18 clang-17 clang-16)
+  if(OLDDOG_ANDROID_CLANG)
+    set(B ${CMAKE_CURRENT_SOURCE_DIR}/bionic)
+    set(OUT ${OLDDOG_SYSROOT}/data/local/tmp/olddog)
+    set(ACF --target=armv7a-linux-androideabi24 -mcpu=cortex-a15 -mthumb -O2 -fPIC -ffreestanding -fno-builtin
+            -fno-stack-protector -nostdlib -fuse-ld=lld -L${OLDDOG_SYSROOT}/system/lib
+            -Wl,--dynamic-linker=/system/bin/linker)
+    add_custom_command(OUTPUT ${OUT}/hello
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${OUT}
+      COMMAND ${OLDDOG_ANDROID_CLANG} ${ACF} -fPIE -pie -o ${OUT}/hello ${B}/crt.c ${B}/hello.c -lc -lm
+      DEPENDS ${B}/crt.c ${B}/hello.c ${B}/bionic.h)
+    add_custom_command(OUTPUT ${OUT}/libplugin.so
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${OUT}
+      COMMAND ${OLDDOG_ANDROID_CLANG} ${ACF} -shared -o ${OUT}/libplugin.so ${B}/plugin.c -lc -lm
+      DEPENDS ${B}/plugin.c ${B}/bionic.h)
+    add_custom_command(OUTPUT ${OUT}/dl
+      COMMAND ${OLDDOG_ANDROID_CLANG} ${ACF} -fPIE -pie -o ${OUT}/dl ${B}/crt.c ${B}/dl.c -lc -ldl
+      DEPENDS ${B}/crt.c ${B}/dl.c ${B}/bionic.h ${OUT}/libplugin.so)
+    add_custom_target(bionic_programs ALL DEPENDS ${OUT}/hello ${OUT}/dl ${OUT}/libplugin.so)
+    add_test(NAME android_bionic_hello_output
+      COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:oldrun> -DROOT=${OLDDOG_SYSROOT}
+        -DPROGRAM=/data/local/tmp/olddog/hello -DARGS=world -DEXPECT_FILE=${B}/hello.expected -DEXPECT_RC=3
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/run_android.cmake)
+    add_test(NAME android_bionic_dlopen
+      COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:oldrun> -DROOT=${OLDDOG_SYSROOT}
+        -DPROGRAM=/data/local/tmp/olddog/dl -DARGS=/data/local/tmp/olddog/libplugin.so -DEXPECT_FILE=${B}/dl.expected
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/run_android.cmake)
+  endif()
 else()
   message(STATUS "No Android sysroot at ${OLDDOG_SYSROOT}: skipping android_* tests (see tools/fetch-android-sysroot.sh)")
 endif()

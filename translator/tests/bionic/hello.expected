@@ -1,0 +1,8 @@
+hello from bionic, argc=2, argv[1]=world
+constructor value 42
+sorted: 0 2 5 8 11 14 19 22 25 28
+formatted: 3.141593 6.022141e+23 0.3
+parsed: 2500.000 -31
+libm: sin(1)=0.841470984808 sqrt(2)=1.414213562373 pow(2,0.5)=1.414213562373 sinf(0.5)=0.479426
+ANDROID_ROOT=/system
+atexit handler ran

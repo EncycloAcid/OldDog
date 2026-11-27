@@ -1,0 +1,8 @@
+missing library: not found (ok)
+constructor ran: 1
+plugin_add(40, 2) = 42
+plugin_hypot(3, 4) = 5.0
+host got: called back from the plugin
+JNI_OnLoad returned 0x10006
+missing symbol: not found (ok)
+dlclose: 0
