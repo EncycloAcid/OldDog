@@ -14,6 +14,7 @@ add_library(olddog_translator STATIC
   src/interpreter.cpp
   src/syscalls.cpp
   src/simd.cpp
+  src/signals.cpp
 )
 # Guest rounding modes are applied with fesetround around single operations.
 set_source_files_properties(src/simd.cpp PROPERTIES COMPILE_OPTIONS "-frounding-math")

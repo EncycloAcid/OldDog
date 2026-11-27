@@ -31,7 +31,8 @@ OldDog app, so the app sees the world it was built for.
   32-bit support.
 - **Translator, milestone 1:** `translator/` runs static 32-bit ARM Linux programs on a 64-bit
   host. It interprets the ARMv7 integer, VFPv4 floating-point and NEON instruction sets in both ARM and Thumb-2 modes. Differential tests check it against
-  native builds of the same C code.
+  native builds of the same C code. It runs Android 7.0's own 32-bit dynamic linker, C library,
+  `toybox` and shell (pipes, scripts, signals) from Google's official system image.
 - Material 3 Expressive UI (dynamic color, expressive motion, flexible app bar, loading indicator).
 
 ## Building

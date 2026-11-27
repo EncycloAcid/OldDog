@@ -9,6 +9,7 @@
 // in simd.cpp; the Thumb decoder rewrites their encodings into A32 form first.
 
 #include <cinttypes>
+#include <csetjmp>
 #include <cstdio>
 #include <string>
 
@@ -1030,6 +1031,9 @@ class Exec {
   void t32_coprocessor(uint32_t ins) {
     if (bits(ins, 27, 24) == 0xf)
       return simd(exec_neon_dp(p_, 0xf2000000u | uint32_t(bit(ins, 28)) << 24 | (ins & 0x00ffffffu)));
+    if (!bit(ins, 28) && bits(ins, 11, 8) == 15 && bits(ins, 27, 24) == 0xe && bit(ins, 4))  // MRC/MCR p15
+      return thread_register(bits(ins, 23, 21), bits(ins, 19, 16), ins & 0xf, bits(ins, 7, 5), bits(ins, 15, 12),
+                             bit(ins, 20));
     if (!bit(ins, 28)) return simd(exec_vfp(p_, 0xe0000000u | (ins & 0x0fffffffu), pcv_));
     undefined("coprocessor instruction");
   }
@@ -1313,7 +1317,24 @@ bool step(Process& p) {
 
 void run(Process& p) {
   Exec cpu(p);
-  while (p.running()) cpu.execute();
+  GuestSignals& s = p.signals;
+  // A guest memory fault the guest handles (SIGSEGV/SIGBUS) longjmps back
+  // here from the host signal handler. The faulting instruction didn't
+  // complete: r15 still points at it, as the handler expects.
+  sigsetjmp(s.fault_jmp, 1);
+  s.fault_jmp_armed = true;
+  for (;;) {
+    while (p.running()) {
+      if (signal_deliverable(s)) {
+        deliver_pending_signal(p);
+        if (!p.running()) break;
+      }
+      cpu.execute();
+    }
+    if (p.stop == StopReason::kUndefined && queue_guest_sigill(p)) continue;
+    break;
+  }
+  s.fault_jmp_armed = false;
 }
 
 }  // namespace olddog

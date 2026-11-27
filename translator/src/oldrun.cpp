@@ -2,7 +2,7 @@
 //
 // oldrun: run a 32-bit ARM Linux executable on a 64-bit host.
 //
-//   oldrun [--strace] [--stats] program [args...]
+//   oldrun [--root DIR] [--strace] [--stats] program [args...]
 
 #include <signal.h>
 #include <unistd.h>
@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -27,6 +28,7 @@ olddog::Process* g_process = nullptr;
 void on_fault(int sig, siginfo_t* info, void*) {
   if (g_process && g_process->mem.contains_host(info->si_addr)) {
     auto guest_addr = uint32_t(static_cast<uint8_t*>(info->si_addr) - g_process->mem.base());
+    if (olddog::queue_guest_fault(*g_process, sig, guest_addr)) siglongjmp(g_process->signals.fault_jmp, 1);
     char buf[160];
     int n = std::snprintf(buf, sizeof buf,
                           "oldrun: guest memory fault: address 0x%08" PRIx32 " at pc=0x%08" PRIx32 "\n",
@@ -41,10 +43,14 @@ void on_fault(int sig, siginfo_t* info, void*) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  bool strace = false, stats = false;
+  bool strace = false, stats = false, guest_env_from_host = false;
+  std::string root, argv0;
   int i = 1;
   for (; i < argc && argv[i][0] == '-'; ++i) {
     if (!std::strcmp(argv[i], "--strace")) strace = true;
+    else if (!std::strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+    else if (!std::strcmp(argv[i], "--argv0") && i + 1 < argc) argv0 = argv[++i];  // used by guest execve
+    else if (!std::strcmp(argv[i], "--guest-env")) guest_env_from_host = true;     // used by guest execve
     else if (!std::strcmp(argv[i], "--stats")) stats = true;
     else {
       std::fprintf(stderr, "oldrun: unknown option %s\n", argv[i]);
@@ -52,26 +58,56 @@ int main(int argc, char** argv) {
     }
   }
   if (i >= argc) {
-    std::fprintf(stderr, "usage: oldrun [--strace] [--stats] program [args...]\n");
+    std::fprintf(stderr, "usage: oldrun [--root DIR] [--strace] [--stats] program [args...]\n");
     return 2;
   }
 
   auto* p = new olddog::Process();
   p->strace = strace;
+  // Absolute paths keep working after we chdir into the root below.
+  auto absolute = [](const std::string& path) {
+    char buf[4096];
+    return realpath(path.c_str(), buf) ? std::string(buf) : path;
+  };
+  if (!root.empty()) root = absolute(root);
+  p->root = root;
+  p->runner = absolute("/proc/self/exe");
   g_process = p;
 
   struct sigaction sa {};
   sa.sa_sigaction = on_fault;
-  sa.sa_flags = SA_SIGINFO;
+  sa.sa_flags = SA_SIGINFO | SA_NODEFER;  // we may longjmp out of the handler
   sigaction(SIGSEGV, &sa, nullptr);
   sigaction(SIGBUS, &sa, nullptr);
 
   std::vector<std::string> guest_argv(argv + i, argv + argc);
-  std::vector<std::string> guest_env;
-  for (char** e = environ; *e; ++e) guest_env.emplace_back(*e);
+  // Absolute but with symlinks kept: multi-call binaries like toybox pick
+  // their applet from argv[0] (/system/bin/ls -> toybox).
+  std::string program = argv[i];
+  if (!program.empty() && program[0] != '/') {
+    char cwd[4096];
+    if (getcwd(cwd, sizeof cwd)) program = std::string(cwd) + "/" + program;
+  }
+  if (!argv0.empty()) guest_argv[0] = argv0;
+  else if (!root.empty() && program.compare(0, root.size(), root) == 0) guest_argv[0] = program.substr(root.size());
+  // A minimal Android-like environment rather than the host's.
+  std::vector<std::string> guest_env = {"PATH=/system/bin", "ANDROID_ROOT=/system", "ANDROID_DATA=/data",
+                                        "HOME=/data", "TMPDIR=/data/local/tmp", "LANG=C"};
+  for (char** e = environ; *e; ++e)
+    if (!std::strncmp(*e, "OLDDOG_", 7)) guest_env.emplace_back(*e + 7);  // OLDDOG_FOO=x -> FOO=x
+  if (guest_env_from_host) {
+    guest_env.clear();
+    for (char** e = environ; *e; ++e) guest_env.emplace_back(*e);
+  }
+  // A guest started from outside its root begins at "/"; one started by a
+  // guest execve keeps the cwd it inherited.
+  if (!root.empty() && !guest_env_from_host) {
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof cwd) || std::string(cwd).compare(0, root.size(), root) != 0) (void)!chdir(root.c_str());
+  }
 
   std::string error;
-  if (!olddog::load_elf(*p, argv[i], guest_argv, guest_env, &error)) {
+  if (!olddog::load_elf(*p, program, guest_argv, guest_env, &error)) {
     std::fprintf(stderr, "oldrun: %s: %s\n", argv[i], error.c_str());
     return 126;
   }

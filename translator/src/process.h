@@ -5,6 +5,7 @@
 #include <string>
 
 #include "memory.h"
+#include "signals.h"
 
 namespace olddog {
 
@@ -51,6 +52,14 @@ struct Process {
   StopReason stop = StopReason::kRunning;
   int exit_code = 0;
   std::string stop_message;
+
+  // Host directory that guest absolute paths resolve into (an Android
+  // system tree, e.g. one made by tools/fetch-android-sysroot.sh).
+  std::string root;
+  std::string exe_path;  // host path of the main executable
+  std::string runner;    // host path of oldrun itself, for guest execve
+
+  GuestSignals signals;
 
   bool strace = false;
   uint64_t instructions = 0;

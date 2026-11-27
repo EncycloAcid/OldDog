@@ -4,6 +4,36 @@ add_executable(unit_tests unit_tests.cpp)
 target_link_libraries(unit_tests PRIVATE olddog_translator)
 add_test(NAME unit_tests COMMAND unit_tests)
 
+# Real Android 7.0 userspace (bionic linker, libc, toybox, mksh) running as
+# guest code. Needs a sysroot from tools/fetch-android-sysroot.sh.
+set(OLDDOG_SYSROOT "${CMAKE_BINARY_DIR}/sysroot" CACHE PATH "Android guest root for the android_* tests")
+if(EXISTS "${OLDDOG_SYSROOT}/system/bin/linker")
+  function(android_test name program args expect)
+    set(rc 0)
+    if(ARGC GREATER 4)
+      set(rc ${ARGV4})
+    endif()
+    add_test(NAME android_${name}
+      COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:oldrun> -DROOT=${OLDDOG_SYSROOT}
+        -DPROGRAM=${program} "-DARGS=${args}" "-DEXPECT=${expect}" -DEXPECT_RC=${rc}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/run_android.cmake)
+  endfunction()
+  android_test(toybox_echo /system/bin/toybox "echo;hello from android" "hello from android\\n")
+  android_test(uname /system/bin/uname "-m" "armv7l\\n")
+  android_test(date_tzdata /system/bin/date "-u;-d;@0;+%Y-%m-%d %H:%M" "1970-01-01 00:00\\n")
+  android_test(sh_exit_code /system/bin/sh "-c;exit 7" "" 7)
+  file(GLOB android_scripts ${CMAKE_CURRENT_SOURCE_DIR}/android/*.sh)
+  foreach(script ${android_scripts})
+    get_filename_component(name ${script} NAME_WE)
+    add_test(NAME android_sh_${name}
+      COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:oldrun> -DROOT=${OLDDOG_SYSROOT} -DSCRIPT=${script}
+        -DEXPECT_FILE=${CMAKE_CURRENT_SOURCE_DIR}/android/${name}.expected
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/run_android.cmake)
+  endforeach()
+else()
+  message(STATUS "No Android sysroot at ${OLDDOG_SYSROOT}: skipping android_* tests (see tools/fetch-android-sysroot.sh)")
+endif()
+
 # Differential tests need clang (any build of it can target ARM) and lld.
 find_program(OLDDOG_CLANG NAMES clang clang-18 clang-17 clang-16)
 find_program(OLDDOG_LLD NAMES ld.lld ld.lld-18 ld.lld-17 ld.lld-16)
