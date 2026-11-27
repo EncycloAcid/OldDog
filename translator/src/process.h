@@ -14,6 +14,7 @@ struct Cpu {
   bool n = false, z = false, c = false, v = false, q = false;
   uint32_t ge = 0;      // APSR.GE[3:0], used by SIMD-in-GPR instructions
   bool thumb = false;   // CPSR.T
+  uint8_t itstate = 0;  // CPSR.IT: Thumb IT-block state (firstcond:mask)
   uint32_t tpidruro = 0;  // TLS pointer read via `mrc p15, 0, rX, c13, c0, 3`
   uint32_t tpidrurw = 0;  // user read/write thread register (c13, c0, 2)
 

@@ -11,7 +11,7 @@ endif()
 add_library(olddog_translator STATIC
   src/memory.cpp
   src/elf_loader.cpp
-  src/interpreter_a32.cpp
+  src/interpreter.cpp
   src/syscalls.cpp
 )
 target_include_directories(olddog_translator PUBLIC src)

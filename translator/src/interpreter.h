@@ -5,7 +5,7 @@
 
 namespace olddog {
 
-// Reference interpreter for ARMv7-A user-mode code.
+// Reference interpreter for ARMv7-A user-mode code (ARM and Thumb-2).
 //
 // This is the correctness baseline for the translator: every instruction is
 // implemented here first and checked by the differential tests. The ARM64 JIT

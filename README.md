@@ -30,7 +30,7 @@ OldDog app, so the app sees the world it was built for.
 - **Device profile:** shows your phone's API level and CPU ABIs, and whether it still has
   32-bit support.
 - **Translator, milestone 1:** `translator/` runs static 32-bit ARM Linux programs on a 64-bit
-  host with a full ARMv7 integer (A32) interpreter. Differential tests check it against
+  host. It interprets the full ARMv7 integer instruction set in both ARM and Thumb-2 modes. Differential tests check it against
   native builds of the same C code.
 - Material 3 Expressive UI (dynamic color, expressive motion, flexible app bar, loading indicator).
 

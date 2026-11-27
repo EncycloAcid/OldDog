@@ -13,17 +13,27 @@
 
 #ifdef OLDDOG_GUEST
 
-static inline int32_t rt_syscall(int32_t nr, int32_t a, int32_t b, int32_t c, int32_t d, int32_t e, int32_t f) {
-  register int32_t r0 __asm__("r0") = a;
-  register int32_t r1 __asm__("r1") = b;
-  register int32_t r2 __asm__("r2") = c;
-  register int32_t r3 __asm__("r3") = d;
-  register int32_t r4 __asm__("r4") = e;
-  register int32_t r5 __asm__("r5") = f;
-  register int32_t r7 __asm__("r7") = nr;
-  __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7) : "memory");
-  return r0;
-}
+// Raw syscall: rt_syscall(nr, a..f). Written in assembly because in Thumb code
+// r7 is the frame pointer and can't be claimed by an inline-asm constraint.
+// The same unified-syntax source assembles as ARM or Thumb-2.
+int32_t rt_syscall(int32_t nr, int32_t a, int32_t b, int32_t c, int32_t d, int32_t e, int32_t f);
+#ifdef __thumb__
+#define RT_FUNC_MODE ".thumb\n.thumb_func\n"
+#else
+#define RT_FUNC_MODE ".arm\n"
+#endif
+__asm__(".text\n.syntax unified\n.global rt_syscall\n.type rt_syscall, %function\n" RT_FUNC_MODE
+        "rt_syscall:\n"
+        "  push {r4, r5, r7, lr}\n"
+        "  mov r7, r0\n"
+        "  mov r0, r1\n"
+        "  mov r1, r2\n"
+        "  mov r2, r3\n"
+        "  ldr r3, [sp, #16]\n"
+        "  ldr r4, [sp, #20]\n"
+        "  ldr r5, [sp, #24]\n"
+        "  svc #0\n"
+        "  pop {r4, r5, r7, pc}\n");
 static inline void rt_write(const void* p, size_t n) { rt_syscall(4, 1, (int32_t)(uintptr_t)p, (int32_t)n, 0, 0, 0); }
 static inline __attribute__((noreturn)) void rt_exit(int code) {
   rt_syscall(248, code, 0, 0, 0, 0, 0);
@@ -75,7 +85,8 @@ int main(int argc, char** argv);
 __attribute__((used)) void rt_start(uint32_t* sp) {
   rt_exit(main((int)sp[0], (char**)(sp + 1)));
 }
-__asm__(".text\n.global _start\n.type _start, %function\n_start:\n  mov r0, sp\n  bl rt_start\n");
+__asm__(".text\n.syntax unified\n.global _start\n.type _start, %function\n" RT_FUNC_MODE
+        "_start:\n  mov r0, sp\n  bl rt_start\n");
 
 #else  // host
 

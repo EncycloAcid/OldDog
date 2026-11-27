@@ -48,6 +48,27 @@ struct Snippet {
   Cpu& cpu() { return p.cpu; }
 };
 
+// Same, for Thumb code given as halfwords (32-bit encodings as hw1, hw2).
+struct ThumbSnippet {
+  Process p;
+  ThumbSnippet(std::initializer_list<uint16_t> code, const std::function<void(Cpu&)>& setup = {},
+               int max_steps = 1000) {
+    p.mem.map_fixed(kCode, 0x1000, kProtRead | kProtWrite | kProtExec);
+    p.mem.map_fixed(kData, 0x1000, kProtRead | kProtWrite);
+    p.mem.map_fixed(kStackTop - 0x1000, 0x1000, kProtRead | kProtWrite);
+    uint32_t a = kCode;
+    for (uint16_t hw : code) p.mem.write<uint16_t>(a, hw), a += 2;
+    p.cpu.r[13] = kStackTop;
+    p.cpu.r[15] = kCode;
+    p.cpu.thumb = true;
+    if (setup) setup(p.cpu);
+    const uint32_t end = a;
+    for (int i = 0; i < max_steps && p.cpu.r[15] >= kCode && p.cpu.r[15] < end; ++i)
+      if (!step(p)) break;
+  }
+  Cpu& cpu() { return p.cpu; }
+};
+
 std::vector<std::pair<const char*, std::function<void()>>> g_tests;
 struct Register {
   Register(const char* n, std::function<void()> f) { g_tests.emplace_back(n, std::move(f)); }
@@ -198,10 +219,7 @@ TEST(tls_register) {
 }
 
 TEST(load_pc_interworks_to_thumb) {
-  Snippet s({0xe592f000}, [](Cpu& c) { c.r[2] = kData; });
-  // memory at kData is 0 -> stays ARM; now try an odd address
-  Snippet t({0xe592f000}, [](Cpu& c) { c.r[2] = kData; });
-  (void)s;
+  Snippet t({0xe592f000}, [](Cpu& c) { c.r[2] = kData; });  // ldr pc, [r2]
   Process& p = t.p;
   p.mem.write<uint32_t>(kData, 0x30001);
   p.cpu = Cpu{};
@@ -215,6 +233,105 @@ TEST(load_pc_interworks_to_thumb) {
 TEST(unknown_instruction_stops_cleanly) {
   Snippet s({0xe7f000f0});  // udf #0
   CHECK_EQ(int(s.p.stop), int(StopReason::kUndefined));
+}
+
+// ---- Thumb-2 ------------------------------------------------------------------
+
+TEST(thumb_adds_sets_flags_outside_it) {
+  ThumbSnippet s({0x1888}, [](Cpu& c) { c.r[1] = 0xffffffff; c.r[2] = 1; });  // adds r0, r1, r2
+  CHECK_EQ(s.cpu().r[0], 0u); CHECK_EQ(s.cpu().z, 1); CHECK_EQ(s.cpu().c, 1);
+}
+
+TEST(thumb_it_block_suppresses_flags) {
+  // cmp r0, r0; ite eq; addeq r1, r1, r2; subne r1, r1, r2
+  ThumbSnippet s({0x4280, 0xbf0c, 0x1889, 0x1a89}, [](Cpu& c) { c.r[0] = 5; c.r[1] = 10; c.r[2] = 3; });
+  CHECK_EQ(s.cpu().r[1], 13u);
+  CHECK_EQ(s.cpu().z, 1);  // the 16-bit ADD inside IT must not write flags
+  CHECK_EQ(s.cpu().itstate, 0u);
+}
+
+TEST(thumb_it_then_else_pattern) {
+  // ittet gt; movgt r0,#1; movgt r1,#2; movle r2,#3; movgt r3,#4
+  ThumbSnippet s({0xbfc5, 0x2001, 0x2102, 0x2203, 0x2304}, [](Cpu& c) {
+    c.r[0] = c.r[1] = c.r[2] = c.r[3] = 0xff;
+    c.z = false; c.n = c.v = false;  // GT holds
+  });
+  CHECK_EQ(s.cpu().r[0], 1u); CHECK_EQ(s.cpu().r[1], 2u);
+  CHECK_EQ(s.cpu().r[2], 0xffu); CHECK_EQ(s.cpu().r[3], 4u);
+  CHECK_EQ(s.cpu().itstate, 0u);
+}
+
+TEST(thumb_modified_immediates) {
+  ThumbSnippet s({0xf04f, 0x10ab, 0xf04f, 0x21ab, 0xf04f, 0x32ab, 0xf04f, 0x532b});
+  CHECK_EQ(s.cpu().r[0], 0x00ab00abu);
+  CHECK_EQ(s.cpu().r[1], 0xab00ab00u);
+  CHECK_EQ(s.cpu().r[2], 0xababababu);
+  CHECK_EQ(s.cpu().r[3], 0x2ac00000u);
+}
+
+TEST(thumb_cbz_cbnz) {
+  // cbz r0, +4; movs r1,#1; movs r2,#2; movs r3,#3; movs r4,#4
+  ThumbSnippet taken({0xb110, 0x2101, 0x2202, 0x2303, 0x2404}, [](Cpu& c) { c.r[0] = 0; });
+  CHECK_EQ(taken.cpu().r[1], 0u); CHECK_EQ(taken.cpu().r[3], 0u); CHECK_EQ(taken.cpu().r[4], 4u);
+  ThumbSnippet not_taken({0xb110, 0x2101, 0x2202, 0x2303, 0x2404}, [](Cpu& c) { c.r[0] = 5; });
+  CHECK_EQ(not_taken.cpu().r[1], 1u); CHECK_EQ(not_taken.cpu().r[4], 4u);
+  ThumbSnippet cbnz({0xb910, 0x2101, 0x2202, 0x2303, 0x2404}, [](Cpu& c) { c.r[0] = 5; });
+  CHECK_EQ(cbnz.cpu().r[1], 0u); CHECK_EQ(cbnz.cpu().r[4], 4u);
+}
+
+TEST(thumb_literal_load_aligns_pc) {
+  // nop; ldr r0, [pc, #4]  -> Align(pc+4, 4) + 4 = kCode + 8
+  ThumbSnippet s({0xbf00, 0x4801, 0xbf00, 0xbf00, 0x5678, 0x1234}, {}, 2);
+  CHECK_EQ(s.cpu().r[0], 0x12345678u);
+}
+
+TEST(thumb_push_pop_interworking) {
+  ThumbSnippet stay({0xb510, 0xbd10}, [](Cpu& c) { c.r[4] = 9; c.r[14] = 0x12345; });  // push {r4,lr}; pop {r4,pc}
+  CHECK_EQ(stay.cpu().r[15], 0x12344u); CHECK_EQ(stay.cpu().thumb, 1); CHECK_EQ(stay.cpu().r[4], 9u);
+  ThumbSnippet to_arm({0xb510, 0xbd10}, [](Cpu& c) { c.r[14] = 0x12344; });
+  CHECK_EQ(to_arm.cpu().thumb, 0);
+}
+
+TEST(thumb32_multiply_divide_bitfield) {
+  ThumbSnippet umull({0xfba2, 0x0103}, [](Cpu& c) { c.r[2] = 0xffffffff; c.r[3] = 2; });
+  CHECK_EQ(umull.cpu().r[0], 0xfffffffeu); CHECK_EQ(umull.cpu().r[1], 1u);
+  ThumbSnippet sdiv({0xfb91, 0xf0f2}, [](Cpu& c) { c.r[1] = uint32_t(-9); c.r[2] = 2; });
+  CHECK_EQ(sdiv.cpu().r[0], uint32_t(-4));
+  ThumbSnippet ubfx({0xf3c1, 0x1007}, [](Cpu& c) { c.r[1] = 0x00000ab0; });
+  CHECK_EQ(ubfx.cpu().r[0], 0xabu);
+  ThumbSnippet bfi({0xf361, 0x200b}, [](Cpu& c) { c.r[0] = 0xffffffff; c.r[1] = 0x5; });
+  CHECK_EQ(bfi.cpu().r[0], 0xfffff5ffu);
+  ThumbSnippet movwt({0xf241, 0x2034, 0xf6ca, 0x30cd});
+  CHECK_EQ(movwt.cpu().r[0], 0xabcd1234u);
+  ThumbSnippet orn({0xf061, 0x00ff}, [](Cpu& c) { c.r[1] = 0x100; });
+  CHECK_EQ(orn.cpu().r[0], 0xffffff00u);
+  ThumbSnippet neg({0x4248}, [](Cpu& c) { c.r[1] = 5; });  // rsbs r0, r1, #0
+  CHECK_EQ(neg.cpu().r[0], uint32_t(-5)); CHECK_EQ(neg.cpu().n, 1); CHECK_EQ(neg.cpu().c, 0);
+}
+
+TEST(thumb32_load_store_addressing) {
+  // ldrd r0, r1, [r2, #8]!
+  ThumbSnippet dd({0xe9f2, 0x0102}, [](Cpu& c) { c.r[2] = kData; }, 0);
+  dd.p.mem.write<uint32_t>(kData + 8, 11);
+  dd.p.mem.write<uint32_t>(kData + 12, 22);
+  step(dd.p);
+  CHECK_EQ(dd.cpu().r[0], 11u); CHECK_EQ(dd.cpu().r[1], 22u); CHECK_EQ(dd.cpu().r[2], kData + 8);
+
+  // ldr.w r0, [r2, #-4]!; ldr r0, [r2], #4
+  ThumbSnippet w({0xf852, 0x0d04, 0xf852, 0x0b04}, [](Cpu& c) { c.r[2] = kData + 8; }, 0);
+  w.p.mem.write<uint32_t>(kData + 4, 77);
+  step(w.p);
+  CHECK_EQ(w.cpu().r[0], 77u); CHECK_EQ(w.cpu().r[2], kData + 4);
+  step(w.p);
+  CHECK_EQ(w.cpu().r[0], 77u); CHECK_EQ(w.cpu().r[2], kData + 8);
+}
+
+TEST(thumb_table_branch) {
+  // tbb [pc, r0]; .byte 1, 2; movs r1, #1; movs r2, #2
+  ThumbSnippet first({0xe8df, 0xf000, 0x0201, 0x2101, 0x2202}, [](Cpu& c) { c.r[0] = 0; });
+  CHECK_EQ(first.cpu().r[1], 1u); CHECK_EQ(first.cpu().r[2], 2u);
+  ThumbSnippet second({0xe8df, 0xf000, 0x0201, 0x2101, 0x2202}, [](Cpu& c) { c.r[0] = 1; });
+  CHECK_EQ(second.cpu().r[1], 0u); CHECK_EQ(second.cpu().r[2], 2u);
 }
 
 }  // namespace

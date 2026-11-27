@@ -52,8 +52,8 @@ library boundaries, where 32-bit structures are converted to 64-bit ones.
 | # | Milestone | Status |
 |---|---|---|
 | 1 | A32 integer interpreter, ELF loader, Linux syscalls, differential test harness | **done** |
-| 2 | Thumb-2 decoder (NDK builds default to Thumb, so this is required) | next |
-| 3 | VFPv3 + NEON (nearly every game uses floating point) | |
+| 2 | Thumb-2 decoder (16- and 32-bit encodings, IT blocks, CBZ, TBB/TBH, ARM⇄Thumb interworking) | **done** |
+| 3 | VFPv3 + NEON (nearly every game uses floating point) | next |
 | 4 | Guest dynamic linker: load `.so` files, relocations, run AOSP's 32-bit bionic as guest code | |
 | 5 | JNI bridge: host ART calls `JNI_OnLoad` and native methods in guest code; guest calls `JNIEnv` functions on the host | |
 | 6 | Graphics/audio/input thunks: EGL, GLES 1/2/3, `ANativeActivity`, OpenSL ES | |
@@ -66,12 +66,13 @@ where the first real game can boot.
 
 ## Testing strategy
 
-Every C file in `translator/tests/guest/` is compiled twice: natively for the
-host, and as a freestanding static ARM32 executable at `-O0`, `-O2` and `-Os`.
+Every C file in `translator/tests/guest/` is compiled natively for the host,
+and as a freestanding static ARM32 executable in both ARM and Thumb-2 mode at
+`-O0`, `-O2` and `-Os` (six guest builds per program).
 The test passes only if `oldrun` prints exactly what the native build printed
-and exits with the same status. Different optimisation levels make the compiler
-emit different instruction mixes (`smmul` for division by constants, `ubfx`,
-`usat`, `ldrd` and so on) from the same source.
+and exits with the same status. Different modes and optimisation levels make the compiler
+emit different instruction mixes (IT blocks, `cbz` and `tbb`/`tbh` in Thumb;
+`smmul` for division by constants, `ubfx`, `usat`, `ldrd` and so on) from the same source.
 
 `tests/unit_tests.cpp` covers flag and edge-case semantics instruction by
 instruction. The encodings come from `llvm-mc -show-encoding`.
@@ -96,13 +97,13 @@ build can target ARM.
 
 ## Known gaps
 
-- **No Thumb, VFP or NEON yet.** The interpreter stops with a clear "undefined:
-  … (planned)" message naming the instruction class and PC.
+- **No VFP or NEON yet.** The interpreter stops with a clear "undefined:
+  … (planned)" message naming the instruction class, PC and encoding.
 - **Single-threaded only.** `futex` waits return `EAGAIN`, and signals are accepted
   but never delivered.
 - **Static executables only** (milestone 4).
-- **Parallel add/subtract** (`UADD8`, `QADD16`, …) is not implemented yet. These
-  show up in hand-written pixel code.
+- **Parallel add/subtract** (`UADD8`, `QADD16`, …) and `SMLALD`/`SMLSLD` are not
+  implemented yet. These show up in hand-written pixel and audio code.
 - **No write protection on guest code pages.** The JIT will need write protection
   to detect self-modifying code. Old games with their own JITs (emulators,
   Lua JIT) depend on `cacheflush` working.
