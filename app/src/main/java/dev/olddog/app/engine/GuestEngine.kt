@@ -14,19 +14,20 @@ interface GuestEngine {
     val guestSdk: Int
 }
 
-enum class EngineStatus { PLANNED, EXPERIMENTAL, READY }
+enum class EngineStatus { PLANNED, IN_DEVELOPMENT, EXPERIMENTAL, READY }
 
 /** Engines on the roadmap, in the order we intend to build them. */
 object EngineRoadmap {
     val engines: List<GuestEngine> = listOf(
         PlannedEngine(
-            id = "container",
-            displayName = "Container (rootless Android 7.1 guest, 64-bit host)",
-            guestSdk = 25,
-        ),
-        PlannedEngine(
             id = "arm32-translator",
             displayName = "ARM32 → ARM64 translation for 64-bit-only phones",
+            guestSdk = 25,
+            status = EngineStatus.IN_DEVELOPMENT,
+        ),
+        PlannedEngine(
+            id = "container",
+            displayName = "Container (rootless Android 7.1 guest, 64-bit host)",
             guestSdk = 25,
         ),
         PlannedEngine(

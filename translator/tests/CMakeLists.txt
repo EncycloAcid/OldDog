@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+
+add_executable(unit_tests unit_tests.cpp)
+target_link_libraries(unit_tests PRIVATE olddog_translator)
+add_test(NAME unit_tests COMMAND unit_tests)
+
+# Differential tests need clang (any build of it can target ARM) and lld.
+find_program(OLDDOG_CLANG NAMES clang clang-18 clang-17 clang-16)
+find_program(OLDDOG_LLD NAMES ld.lld ld.lld-18 ld.lld-17 ld.lld-16)
+if(NOT OLDDOG_CLANG OR NOT OLDDOG_LLD)
+  message(WARNING "clang/ld.lld not found: skipping differential guest tests")
+  return()
+endif()
+
+set(GUEST_PROGRAMS hello arith memory control)
+set(GUEST_OPT_LEVELS O0 O2 Os)
+set(GUEST_FLAGS
+  --target=armv7a-linux-gnueabi -mcpu=cortex-a15 -marm -mfloat-abi=soft
+  -ffreestanding -fno-builtin -fno-stack-protector -fno-pic
+  -nostdlib -static -fuse-ld=lld -Wno-unused-function
+  -DOLDDOG_GUEST)
+
+set(guest_elfs)
+foreach(prog ${GUEST_PROGRAMS})
+  set(src ${CMAKE_CURRENT_SOURCE_DIR}/guest/${prog}.c)
+
+  add_executable(native_${prog} ${src})
+  target_compile_options(native_${prog} PRIVATE -O1 -Wno-unused-function)
+
+  foreach(opt ${GUEST_OPT_LEVELS})
+    set(elf ${CMAKE_CURRENT_BINARY_DIR}/guest_${prog}_${opt}.elf)
+    add_custom_command(
+      OUTPUT ${elf}
+      COMMAND ${OLDDOG_CLANG} ${GUEST_FLAGS} -${opt} -o ${elf} ${src}
+      DEPENDS ${src} ${CMAKE_CURRENT_SOURCE_DIR}/guest/tinyrt.h
+      COMMENT "Building 32-bit ARM guest ${prog} (-${opt})")
+    list(APPEND guest_elfs ${elf})
+    add_test(NAME diff_${prog}_${opt}
+      COMMAND ${CMAKE_COMMAND}
+        -DHOST=$<TARGET_FILE:native_${prog}>
+        -DRUNNER=$<TARGET_FILE:oldrun>
+        -DGUEST=${elf}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/run_diff.cmake)
+  endforeach()
+endforeach()
+add_custom_target(guest_programs ALL DEPENDS ${guest_elfs})

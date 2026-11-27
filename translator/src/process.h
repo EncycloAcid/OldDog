@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+#include "memory.h"
+
+namespace olddog {
+
+// Architectural state of one guest ARMv7 thread (user mode only).
+struct Cpu {
+  uint32_t r[16] = {};  // r13 = sp, r14 = lr, r15 = address of current instruction
+  bool n = false, z = false, c = false, v = false, q = false;
+  uint32_t ge = 0;      // APSR.GE[3:0], used by SIMD-in-GPR instructions
+  bool thumb = false;   // CPSR.T
+  uint32_t tpidruro = 0;  // TLS pointer read via `mrc p15, 0, rX, c13, c0, 3`
+  uint32_t tpidrurw = 0;  // user read/write thread register (c13, c0, 2)
+
+  // Exclusive monitor for LDREX/STREX.
+  bool excl_valid = false;
+  uint32_t excl_addr = 0;
+
+  uint32_t apsr() const {
+    return uint32_t(n) << 31 | uint32_t(z) << 30 | uint32_t(c) << 29 | uint32_t(v) << 28 |
+           uint32_t(q) << 27 | (ge & 0xf) << 16 | uint32_t(thumb) << 5 | 0x10 /* USR mode */;
+  }
+};
+
+enum class StopReason {
+  kRunning,
+  kExited,          // guest called exit/exit_group
+  kUndefined,       // instruction we don't implement (yet)
+  kUnsupported,     // something we know about but deliberately don't do
+};
+
+// One guest program: address space, a single thread, and kernel-side state.
+struct Process {
+  GuestMemory mem;
+  Cpu cpu;
+
+  uint32_t brk_start = 0;
+  uint32_t brk_cur = 0;
+
+  StopReason stop = StopReason::kRunning;
+  int exit_code = 0;
+  std::string stop_message;
+
+  bool strace = false;
+  uint64_t instructions = 0;
+
+  bool running() const { return stop == StopReason::kRunning; }
+  void halt(StopReason why, std::string msg) {
+    stop = why;
+    stop_message = std::move(msg);
+  }
+};
+
+}  // namespace olddog

@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Instruction-level tests. Encodings come from `llvm-mc -triple=armv7a -show-encoding`.
+
+#include <cinttypes>
+#include <cstdio>
+#include <functional>
+#include <initializer_list>
+#include <string>
+#include <vector>
+
+#include "interpreter.h"
+
+using namespace olddog;
+
+namespace {
+
+constexpr uint32_t kCode = 0x10000, kData = 0x20000, kStackTop = 0x40000;
+int g_failures = 0, g_checks = 0;
+
+#define CHECK_EQ(actual, expected)                                                                       \
+  do {                                                                                                   \
+    ++g_checks;                                                                                          \
+    uint64_t a_ = uint64_t(actual), e_ = uint64_t(expected);                                             \
+    if (a_ != e_) {                                                                                      \
+      ++g_failures;                                                                                      \
+      std::fprintf(stderr, "  FAIL %s:%d: %s = 0x%" PRIx64 ", expected 0x%" PRIx64 "\n", __FILE__, __LINE__, \
+                   #actual, a_, e_);                                                                     \
+    }                                                                                                    \
+  } while (0)
+
+// Runs `code` until the PC leaves it (or the process stops).
+struct Snippet {
+  Process p;
+  Snippet(std::initializer_list<uint32_t> code, const std::function<void(Cpu&)>& setup = {}) {
+    p.mem.map_fixed(kCode, 0x1000, kProtRead | kProtWrite | kProtExec);
+    p.mem.map_fixed(kData, 0x1000, kProtRead | kProtWrite);
+    p.mem.map_fixed(kStackTop - 0x1000, 0x1000, kProtRead | kProtWrite);
+    uint32_t a = kCode;
+    for (uint32_t ins : code) p.mem.write<uint32_t>(a, ins), a += 4;
+    p.cpu.r[13] = kStackTop;
+    p.cpu.r[15] = kCode;
+    if (setup) setup(p.cpu);
+    const uint32_t end = a;
+    for (int guard = 0; guard < 1000 && p.cpu.r[15] >= kCode && p.cpu.r[15] < end; ++guard)
+      if (!step(p)) break;
+  }
+  Cpu& cpu() { return p.cpu; }
+};
+
+std::vector<std::pair<const char*, std::function<void()>>> g_tests;
+struct Register {
+  Register(const char* n, std::function<void()> f) { g_tests.emplace_back(n, std::move(f)); }
+};
+#define TEST(name) \
+  void name();     \
+  Register reg_##name(#name, name); \
+  void name()
+
+TEST(adds_sets_overflow) {
+  Snippet s({0xe0900001}, [](Cpu& c) { c.r[0] = 0x7fffffff; c.r[1] = 1; });
+  CHECK_EQ(s.cpu().r[0], 0x80000000u);
+  CHECK_EQ(s.cpu().n, 1); CHECK_EQ(s.cpu().z, 0); CHECK_EQ(s.cpu().c, 0); CHECK_EQ(s.cpu().v, 1);
+}
+
+TEST(subs_borrow_and_zero) {
+  Snippet a({0xe0500001}, [](Cpu& c) { c.r[0] = 0; c.r[1] = 1; });
+  CHECK_EQ(a.cpu().r[0], 0xffffffffu);
+  CHECK_EQ(a.cpu().c, 0);  // borrow
+  CHECK_EQ(a.cpu().v, 0);
+  Snippet b({0xe0500001}, [](Cpu& c) { c.r[0] = 5; c.r[1] = 5; });
+  CHECK_EQ(b.cpu().z, 1); CHECK_EQ(b.cpu().c, 1);
+}
+
+TEST(shifter_carry_out) {
+  Snippet lsl({0xe1b00081}, [](Cpu& c) { c.r[1] = 0x80000001; });  // lsls r0, r1, #1
+  CHECK_EQ(lsl.cpu().r[0], 2u); CHECK_EQ(lsl.cpu().c, 1);
+  Snippet rrx({0xe1b00061}, [](Cpu& c) { c.r[1] = 2; c.c = true; });  // rrxs r0, r1
+  CHECK_EQ(rrx.cpu().r[0], 0x80000001u); CHECK_EQ(rrx.cpu().c, 0);
+  Snippet lsr32({0xe1b00231}, [](Cpu& c) { c.r[1] = 0x80000000; c.r[2] = 32; });  // lsrs r0, r1, r2
+  CHECK_EQ(lsr32.cpu().r[0], 0u); CHECK_EQ(lsr32.cpu().c, 1); CHECK_EQ(lsr32.cpu().z, 1);
+  Snippet asr32({0xe1b00041}, [](Cpu& c) { c.r[1] = 0x80000000; });  // asrs r0, r1, #32
+  CHECK_EQ(asr32.cpu().r[0], 0xffffffffu); CHECK_EQ(asr32.cpu().c, 1);
+}
+
+TEST(adc_uses_carry) {
+  Snippet s({0xe0a00001}, [](Cpu& c) { c.r[0] = 1; c.r[1] = 2; c.c = true; });
+  CHECK_EQ(s.cpu().r[0], 4u);
+}
+
+TEST(conditional_execution) {
+  // cmp r0, #3; moveq r1, #1; movne r1, #2
+  Snippet eq({0xe3500003, 0x03a01001, 0x13a01002}, [](Cpu& c) { c.r[0] = 3; });
+  CHECK_EQ(eq.cpu().r[1], 1u);
+  Snippet ne({0xe3500003, 0x03a01001, 0x13a01002}, [](Cpu& c) { c.r[0] = 4; });
+  CHECK_EQ(ne.cpu().r[1], 2u);
+}
+
+TEST(movw_movt) {
+  Snippet s({0xe3010234, 0xe34a0bcd});
+  CHECK_EQ(s.cpu().r[0], 0xabcd1234u);
+}
+
+TEST(long_multiplies) {
+  Snippet u({0xe0810392}, [](Cpu& c) { c.r[2] = 0xffffffff; c.r[3] = 0xffffffff; });
+  CHECK_EQ(u.cpu().r[0], 1u); CHECK_EQ(u.cpu().r[1], 0xfffffffeu);
+  Snippet sm({0xe0c10392}, [](Cpu& c) { c.r[2] = uint32_t(-2); c.r[3] = 3; });
+  CHECK_EQ(sm.cpu().r[0], 0xfffffffau); CHECK_EQ(sm.cpu().r[1], 0xffffffffu);
+  Snippet mla({0xe0203291}, [](Cpu& c) { c.r[1] = 6; c.r[2] = 7; c.r[3] = 100; });
+  CHECK_EQ(mla.cpu().r[0], 142u);
+  Snippet smmul({0xe750f211}, [](Cpu& c) { c.r[1] = 0x40000000; c.r[2] = 8; });
+  CHECK_EQ(smmul.cpu().r[0], 2u);
+}
+
+TEST(clz_rev_bitfields) {
+  Snippet clz({0xe16f0f11}, [](Cpu& c) { c.r[1] = 0x00010000; });
+  CHECK_EQ(clz.cpu().r[0], 15u);
+  Snippet clz0({0xe16f0f11}, [](Cpu& c) { c.r[1] = 0; });
+  CHECK_EQ(clz0.cpu().r[0], 32u);
+  Snippet rev({0xe6bf0f31}, [](Cpu& c) { c.r[1] = 0x11223344; });
+  CHECK_EQ(rev.cpu().r[0], 0x44332211u);
+  Snippet ubfx({0xe7e70251}, [](Cpu& c) { c.r[1] = 0x00000ab0; });
+  CHECK_EQ(ubfx.cpu().r[0], 0xabu);
+  Snippet sbfx({0xe7a70251}, [](Cpu& c) { c.r[1] = 0x00000ab0; });
+  CHECK_EQ(sbfx.cpu().r[0], 0xffffffabu);
+  Snippet bfi({0xe7cb0411}, [](Cpu& c) { c.r[0] = 0xffffffff; c.r[1] = 0x5; });
+  CHECK_EQ(bfi.cpu().r[0], 0xfffff5ffu);
+  Snippet uxtab({0xe6e10472}, [](Cpu& c) { c.r[1] = 1000; c.r[2] = 0x0000ff00; });
+  CHECK_EQ(uxtab.cpu().r[0], 1255u);
+}
+
+TEST(saturation) {
+  Snippet ssat({0xe6a70011}, [](Cpu& c) { c.r[1] = 300; });
+  CHECK_EQ(ssat.cpu().r[0], 127u); CHECK_EQ(ssat.cpu().q, 1);
+  Snippet ssat_neg({0xe6a70011}, [](Cpu& c) { c.r[1] = uint32_t(-300); });
+  CHECK_EQ(ssat_neg.cpu().r[0], uint32_t(-128));
+  Snippet usat({0xe6e80011}, [](Cpu& c) { c.r[1] = uint32_t(-5); });
+  CHECK_EQ(usat.cpu().r[0], 0u);
+}
+
+TEST(division) {
+  Snippet sdiv({0xe710f211}, [](Cpu& c) { c.r[1] = uint32_t(-7); c.r[2] = 2; });
+  CHECK_EQ(sdiv.cpu().r[0], uint32_t(-3));  // rounds toward zero
+  Snippet udiv0({0xe730f211}, [](Cpu& c) { c.r[1] = 7; c.r[2] = 0; });
+  CHECK_EQ(udiv0.cpu().r[0], 0u);  // ARM defines x/0 = 0
+}
+
+TEST(halfword_and_byte_memory) {
+  // strh r1,[r2,#2]; ldrsh r0,[r2,#2]; ldrh r3,[r2,#2]
+  Snippet h({0xe1c210b2, 0xe1d200f2, 0xe1d230b2}, [](Cpu& c) { c.r[1] = 0xbeef8001; c.r[2] = kData; });
+  CHECK_EQ(h.cpu().r[0], 0xffff8001u);
+  CHECK_EQ(h.cpu().r[3], 0x8001u);
+  // strb r1,[r2],#1 (post-index); ldrsb r0,[r2,#-1]! (pre-index, writeback)
+  Snippet b({0xe4c21001, 0xe17200d1}, [](Cpu& c) { c.r[1] = 0x80; c.r[2] = kData; });
+  CHECK_EQ(b.cpu().r[0], 0xffffff80u);
+  CHECK_EQ(b.cpu().r[2], kData);
+}
+
+TEST(push_pop_and_calls) {
+  // push {r4, lr}; pop {r4, pc}  -> returns to lr
+  Snippet s({0xe92d4010, 0xe8bd8010}, [](Cpu& c) { c.r[4] = 42; c.r[14] = 0x12344; });
+  CHECK_EQ(s.cpu().r[15], 0x12344u);
+  CHECK_EQ(s.cpu().r[4], 42u);
+  CHECK_EQ(s.cpu().r[13], kStackTop);
+  // bl .+16 lands on the 5th word; bx lr returns
+  Snippet call({0xeb000002, 0xe3a00001, 0xe3a00001, 0xe3a00001, 0xe12fff1e});
+  CHECK_EQ(call.cpu().r[0], 1u);  // ran the instruction after the BL once, on return
+  CHECK_EQ(call.cpu().r[14], kCode + 4);
+}
+
+TEST(ldm_stm_writeback) {
+  // stmdb r2!, {r0, r1}; ldm r2!, {r0, r1, r3}
+  Snippet s({0xe9220003, 0xe8b2000b}, [](Cpu& c) { c.r[0] = 11; c.r[1] = 22; c.r[2] = kData + 0x100; });
+  CHECK_EQ(s.cpu().r[0], 11u);
+  CHECK_EQ(s.cpu().r[1], 22u);
+  CHECK_EQ(s.cpu().r[2], kData + 0x100 + 4);  // -8 then +12
+}
+
+TEST(pc_relative) {
+  Snippet adr({0xe28f0004});  // adr r0, #4  => pc + 8 + 4
+  CHECK_EQ(adr.cpu().r[0], kCode + 12);
+  Snippet ldr({0xe51f0008});  // ldr r0, [pc, #-8] reads its own encoding
+  CHECK_EQ(ldr.cpu().r[0], 0xe51f0008u);
+}
+
+TEST(exclusives) {
+  // ldrex r0,[r2]; strex r3,r1,[r2]
+  Snippet s({0xe1920f9f, 0xe1823f91}, [](Cpu& c) { c.r[1] = 99; c.r[2] = kData; });
+  CHECK_EQ(s.cpu().r[3], 0u);
+  CHECK_EQ(s.p.mem.read<uint32_t>(kData), 99u);
+  Snippet fail({0xe1823f91}, [](Cpu& c) { c.r[1] = 99; c.r[2] = kData; });  // no ldrex first
+  CHECK_EQ(fail.cpu().r[3], 1u);
+}
+
+TEST(tls_register) {
+  Snippet s({0xee1d0f70}, [](Cpu& c) { c.tpidruro = 0xcafe0000; });
+  CHECK_EQ(s.cpu().r[0], 0xcafe0000u);
+}
+
+TEST(load_pc_interworks_to_thumb) {
+  Snippet s({0xe592f000}, [](Cpu& c) { c.r[2] = kData; });
+  // memory at kData is 0 -> stays ARM; now try an odd address
+  Snippet t({0xe592f000}, [](Cpu& c) { c.r[2] = kData; });
+  (void)s;
+  Process& p = t.p;
+  p.mem.write<uint32_t>(kData, 0x30001);
+  p.cpu = Cpu{};
+  p.cpu.r[2] = kData;
+  p.cpu.r[15] = kCode;
+  step(p);
+  CHECK_EQ(p.cpu.thumb, 1);
+  CHECK_EQ(p.cpu.r[15], 0x30000u);
+}
+
+TEST(unknown_instruction_stops_cleanly) {
+  Snippet s({0xe7f000f0});  // udf #0
+  CHECK_EQ(int(s.p.stop), int(StopReason::kUndefined));
+}
+
+}  // namespace
+
+int main() {
+  for (auto& [name, fn] : g_tests) {
+    int before = g_failures;
+    fn();
+    std::printf("%s %s\n", g_failures == before ? "ok  " : "FAIL", name);
+  }
+  std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}

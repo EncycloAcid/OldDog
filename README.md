@@ -4,9 +4,9 @@
 apps and games on new Android phones. It has a Material 3 Expressive interface, no paywall
 and no ads.
 
-> Status: **early.** Today OldDog can *diagnose* why an old APK won't run on your phone.
-> The engine that actually runs those apps is the next milestone. See
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> Status: **early.** The app can *diagnose* why an old APK won't run on your phone.
+> The engine, starting with a 32-bit ARM → 64-bit translator for old games, is being built
+> in [`translator/`](translator). See [docs/TRANSLATOR.md](docs/TRANSLATOR.md).
 
 ## Why old apps break
 
@@ -29,15 +29,24 @@ OldDog app, so the app sees the world it was built for.
   plain language.
 - **Device profile:** shows your phone's API level and CPU ABIs, and whether it still has
   32-bit support.
+- **Translator, milestone 1:** `translator/` runs static 32-bit ARM Linux programs on a 64-bit
+  host with a full ARMv7 integer (A32) interpreter. Differential tests check it against
+  native builds of the same C code.
 - Material 3 Expressive UI (dynamic color, expressive motion, flexible app bar, loading indicator).
 
 ## Building
 
-Requirements: JDK 17+ and the Android SDK (API 37).
+App: JDK 17+ and the Android SDK (API 37.1).
 
 ```sh
 ./gradlew testDebugUnitTest   # JVM unit tests for the compatibility rules
 ./gradlew assembleDebug       # app/build/outputs/apk/debug/app-debug.apk
+```
+
+Translator: CMake, Ninja, clang and lld.
+
+```sh
+cd translator && cmake -S . -B build -G Ninja && ninja -C build && (cd build && ctest)
 ```
 
 ## Project layout
@@ -45,9 +54,10 @@ Requirements: JDK 17+ and the Android SDK (API 37).
 ```
 app/src/main/java/dev/olddog/app/
   compat/   APK inspection and pure compatibility rules (unit-tested)
-  engine/   Guest engine contract and roadmap (not implemented yet)
+  engine/   Guest engine contract and roadmap
   ui/       Compose UI, Material 3 Expressive theme
-docs/       Architecture and roadmap
+translator/ ARM32 → ARM64 translator (C++17): interpreter, ELF loader, syscalls, tests
+docs/       Architecture, translator design, roadmap
 ```
 
 ## Contributing
@@ -58,5 +68,5 @@ binary translation, QEMU or graphics (GLES/Vulkan passthrough). Read
 
 ## License
 
-To be decided before the first release. Apache-2.0 is the leading candidate because it
-matches AOSP. See the open questions in the architecture doc.
+[Apache-2.0](LICENSE). Please don't copy code from GPL projects (QEMU, Box86, FEX) into
+this repository.

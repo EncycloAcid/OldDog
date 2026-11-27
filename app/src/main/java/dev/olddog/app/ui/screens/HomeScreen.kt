@@ -111,7 +111,7 @@ fun HomeScreen(vm: HomeViewModel) {
                     Column(Modifier.padding(16.dp)) {
                         Text(engine.displayName, style = MaterialTheme.typography.bodyLarge)
                         Text(
-                            "${engine.status.name.lowercase().replaceFirstChar(Char::uppercase)} · guest API ${engine.guestSdk}",
+                            "${engine.status.name.lowercase().replace('_', ' ').replaceFirstChar(Char::uppercase)} · guest API ${engine.guestSdk}",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
