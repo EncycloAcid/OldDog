@@ -1,0 +1,4 @@
+<resources>
+    <style name="Theme.OldDog" parent="android:Theme.Material.Light.NoActionBar" />
+    <color name="ic_launcher_background">#FFDCBD</color>
+</resources>
