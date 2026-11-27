@@ -5,14 +5,15 @@
 // Encodings follow the ARM Architecture Reference Manual (ARMv7-A/R): A32 in
 // chapter A5, T32 in chapter A6. Both decoders feed the same semantic helpers
 // (alu, loads/stores, multiplies, media ops), so an instruction behaves
-// identically whichever encoding reached it. VFP and Advanced SIMD (NEON) are
-// recognised and reported as not yet implemented.
+// identically whichever encoding reached it. VFP and Advanced SIMD (NEON) live
+// in simd.cpp; the Thumb decoder rewrites their encodings into A32 form first.
 
 #include <cinttypes>
 #include <cstdio>
 #include <string>
 
 #include "interpreter.h"
+#include "simd.h"
 #include "syscalls.h"
 
 namespace olddog {
@@ -468,6 +469,11 @@ class Exec {
     return (dst & ~mask) | ((src << lsb) & mask);
   }
 
+  void simd(SimdResult r) {
+    if (r.status == SimdStatus::kUndefined) undefined(r.what);
+    else if (r.status == SimdStatus::kUnsupported) unsupported(r.what);
+  }
+
   void supervisor_call() {
     // The syscall sees the post-instruction PC, as on real hardware.
     cpu_.r[15] = next_;
@@ -505,7 +511,7 @@ class Exec {
       case 5:
         if (bit(ins, 24)) cpu_.r[14] = next_;
         return branch(pcv_ + (uint32_t(sext(ins & 0xffffff, 24)) << 2));
-      case 6: return undefined("VFP/NEON load/store (VFP is planned)");
+      case 6: return simd(exec_vfp(p_, ins, pcv_));  // VLDR/VSTR/VLDM/VSTM, 64-bit VMOV
       default:
         if (bit(ins, 24)) return supervisor_call();
         return arm_coprocessor(ins);
@@ -759,7 +765,7 @@ class Exec {
 
   void arm_coprocessor(uint32_t ins) {
     const uint32_t cp = bits(ins, 11, 8);
-    if ((cp & 0xe) == 0xa) return undefined("VFP instruction (VFP is planned)");
+    if ((cp & 0xe) == 0xa) return simd(exec_vfp(p_, ins, pcv_));
     if (cp == 15 && bit(ins, 4))
       return thread_register(bits(ins, 23, 21), bits(ins, 19, 16), ins & 0xf, bits(ins, 7, 5), bits(ins, 15, 12),
                              bit(ins, 20));
@@ -790,8 +796,8 @@ class Exec {
       return;
     }
     if (bits(ins, 27, 26) == 1 && bits(ins, 21, 20) == 1 && bits(ins, 15, 12) == 0xf) return;  // PLD/PLDW/PLI
-    if (bits(ins, 27, 25) == 1) return undefined("NEON data-processing (NEON is planned)");
-    if (bits(ins, 27, 24) == 4 && !bit(ins, 20)) return undefined("NEON element/structure load/store (NEON is planned)");
+    if (bits(ins, 27, 25) == 1) return simd(exec_neon_dp(p_, ins));
+    if (bits(ins, 27, 24) == 4 && !bit(ins, 20)) return simd(exec_neon_load_store(p_, ins));
     undefined("unconditional-space instruction");
   }
 
@@ -1001,7 +1007,7 @@ class Exec {
       if ((op2 & 0x64) == 0x00) return t32_load_store_multiple(ins);
       if ((op2 & 0x64) == 0x04) return t32_dual_exclusive_table(ins);
       if ((op2 & 0x60) == 0x20) return t32_dp_shifted_register(ins);
-      return undefined("VFP/NEON instruction (VFP and NEON are planned)");
+      return t32_coprocessor(ins);
     }
     if (op1 == 2) {
       if (bit(ins, 15)) return t32_branch_misc(ins);
@@ -1009,12 +1015,23 @@ class Exec {
     }
     if ((op2 & 0x71) == 0x00) return t32_store_single(ins);
     if ((op2 & 0x67) == 0x01 || (op2 & 0x67) == 0x03 || (op2 & 0x67) == 0x05) return t32_load_single(ins);
-    if ((op2 & 0x71) == 0x10) return undefined("NEON element/structure load/store (NEON is planned)");
+    if ((op2 & 0x71) == 0x10)  // NEON loads/stores: 1111 1001 xxx0 -> A32 1111 0100 xxx0
+      return simd(exec_neon_load_store(p_, 0xf4000000u | (ins & 0x00ffffffu)));
     if ((op2 & 0x70) == 0x20) return t32_dp_register(ins);
     if ((op2 & 0x78) == 0x30) return t32_multiply(ins);
     if ((op2 & 0x78) == 0x38) return t32_long_multiply_divide(ins);
-    if (op2 & 0x40) return undefined("VFP/NEON instruction (VFP and NEON are planned)");
+    if (op2 & 0x40) return t32_coprocessor(ins);
     undefined();
+  }
+
+  // Coprocessor space and NEON data processing. T32 puts NEON's U bit at 28
+  // (111U 1111) where A32 has it at 24 (1111 001U); VFP encodings match A32
+  // once the top nibble is treated as an "always" condition.
+  void t32_coprocessor(uint32_t ins) {
+    if (bits(ins, 27, 24) == 0xf)
+      return simd(exec_neon_dp(p_, 0xf2000000u | uint32_t(bit(ins, 28)) << 24 | (ins & 0x00ffffffu)));
+    if (!bit(ins, 28)) return simd(exec_vfp(p_, 0xe0000000u | (ins & 0x0fffffffu), pcv_));
+    undefined("coprocessor instruction");
   }
 
   void t32_load_store_multiple(uint32_t ins) {

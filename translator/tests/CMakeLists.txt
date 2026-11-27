@@ -12,12 +12,15 @@ if(NOT OLDDOG_CLANG OR NOT OLDDOG_LLD)
   return()
 endif()
 
-set(GUEST_PROGRAMS hello arith memory control interwork)
+set(GUEST_PROGRAMS hello arith memory control interwork float neon)
 # Each program is built in ARM and Thumb-2 mode at several optimisation levels.
 set(GUEST_MODES arm thumb)
 set(GUEST_OPT_LEVELS O0 O2 Os)
+# Hard-float ABI with NEON/VFPv4, as Android armeabi-v7a code is built today.
+# FP contraction is off on both sides so neither compiler fuses on its own.
+set(FP_FLAGS -ffp-contract=off -fno-math-errno)
 set(GUEST_FLAGS
-  --target=armv7a-linux-gnueabi -mcpu=cortex-a15 -mfloat-abi=soft
+  --target=armv7a-linux-gnueabihf -mcpu=cortex-a15 -mfpu=neon-vfpv4 -mfloat-abi=hard ${FP_FLAGS}
   -ffreestanding -fno-builtin -fno-stack-protector -fno-pic
   -nostdlib -static -fuse-ld=lld -Wno-unused-function
   -DOLDDOG_GUEST)
@@ -27,7 +30,8 @@ foreach(prog ${GUEST_PROGRAMS})
   set(src ${CMAKE_CURRENT_SOURCE_DIR}/guest/${prog}.c)
 
   add_executable(native_${prog} ${src})
-  target_compile_options(native_${prog} PRIVATE -O1 -Wno-unused-function)
+  target_compile_options(native_${prog} PRIVATE -O1 -Wno-unused-function ${FP_FLAGS})
+  target_link_libraries(native_${prog} PRIVATE m)
 
   foreach(mode ${GUEST_MODES})
     foreach(opt ${GUEST_OPT_LEVELS})

@@ -3,7 +3,9 @@
 // Instruction-level tests. Encodings come from `llvm-mc -triple=armv7a -show-encoding`.
 
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <string>
@@ -32,7 +34,7 @@ int g_failures = 0, g_checks = 0;
 // Runs `code` until the PC leaves it (or the process stops).
 struct Snippet {
   Process p;
-  Snippet(std::initializer_list<uint32_t> code, const std::function<void(Cpu&)>& setup = {}) {
+  Snippet(std::initializer_list<uint32_t> code, const std::function<void(Cpu&)>& setup = {}, int max_steps = 1000) {
     p.mem.map_fixed(kCode, 0x1000, kProtRead | kProtWrite | kProtExec);
     p.mem.map_fixed(kData, 0x1000, kProtRead | kProtWrite);
     p.mem.map_fixed(kStackTop - 0x1000, 0x1000, kProtRead | kProtWrite);
@@ -42,7 +44,7 @@ struct Snippet {
     p.cpu.r[15] = kCode;
     if (setup) setup(p.cpu);
     const uint32_t end = a;
-    for (int guard = 0; guard < 1000 && p.cpu.r[15] >= kCode && p.cpu.r[15] < end; ++guard)
+    for (int guard = 0; guard < max_steps && p.cpu.r[15] >= kCode && p.cpu.r[15] < end; ++guard)
       if (!step(p)) break;
   }
   Cpu& cpu() { return p.cpu; }
@@ -332,6 +334,177 @@ TEST(thumb_table_branch) {
   CHECK_EQ(first.cpu().r[1], 1u); CHECK_EQ(first.cpu().r[2], 2u);
   ThumbSnippet second({0xe8df, 0xf000, 0x0201, 0x2101, 0x2202}, [](Cpu& c) { c.r[0] = 1; });
   CHECK_EQ(second.cpu().r[1], 0u); CHECK_EQ(second.cpu().r[2], 2u);
+}
+
+// ---- VFP --------------------------------------------------------------------
+
+uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+uint64_t dbits(double d) { uint64_t u; std::memcpy(&u, &d, 8); return u; }
+uint32_t S(const Cpu& c, int n) { return uint32_t(c.d[n / 2] >> (32 * (n % 2))); }
+void setS(Cpu& c, int n, uint32_t v) {
+  uint64_t& d = c.d[n / 2];
+  int sh = 32 * (n % 2);
+  d = (d & ~(0xffffffffull << sh)) | uint64_t(v) << sh;
+}
+
+TEST(vfp_basic_arith) {
+  Snippet mul({0xee200a81}, [](Cpu& c) { setS(c, 1, fbits(1.5f)); setS(c, 2, fbits(-4.0f)); });  // vmul.f32 s0,s1,s2
+  CHECK_EQ(S(mul.cpu(), 0), fbits(-6.0f));
+  Snippet add({0xee300a81}, [](Cpu& c) { setS(c, 1, fbits(0.1f)); setS(c, 2, fbits(0.2f)); });   // vadd.f32
+  CHECK_EQ(S(add.cpu(), 0), fbits(0.1f + 0.2f));
+  Snippet div({0xee810b02}, [](Cpu& c) { c.d[1] = dbits(1.0); c.d[2] = dbits(3.0); });            // vdiv.f64 d0,d1,d2
+  CHECK_EQ(div.cpu().d[0], dbits(1.0 / 3.0));
+  Snippet sq({0xeeb10bc1}, [](Cpu& c) { c.d[1] = dbits(2.0); });                                  // vsqrt.f64 d0,d1
+  CHECK_EQ(sq.cpu().d[0], 0x3ff6a09e667f3bcdull);
+  // vnmla.f32 s0,s1,s2: s0 = -s0 - s1*s2
+  Snippet nmla({0xee100ac1}, [](Cpu& c) { setS(c, 0, fbits(1.0f)); setS(c, 1, fbits(2.0f)); setS(c, 2, fbits(3.0f)); });
+  CHECK_EQ(S(nmla.cpu(), 0), fbits(-7.0f));
+}
+
+TEST(vfp_arm_nan_rules) {
+  // 0 * inf gives the ARM default NaN, which is positive (x86 would give 0xffc00000)
+  Snippet dn({0xee200a81}, [](Cpu& c) { setS(c, 1, 0); setS(c, 2, 0x7f800000); });
+  CHECK_EQ(S(dn.cpu(), 0), 0x7fc00000u);
+  // A signalling NaN wins over an earlier quiet NaN, and comes out quietened
+  Snippet sn({0xee300a81}, [](Cpu& c) { setS(c, 1, 0x7fc00001); setS(c, 2, 0x7f800002); });
+  CHECK_EQ(S(sn.cpu(), 0), 0x7fc00002u);
+  // FPSCR.DN replaces every NaN result with the default NaN: vmsr fpscr, r0; vadd
+  Snippet dnmode({0xeee10a10, 0xee300a81}, [](Cpu& c) { c.r[0] = 1u << 25; setS(c, 1, 0x7fc12345); setS(c, 2, 0); });
+  CHECK_EQ(S(dnmode.cpu(), 0), 0x7fc00000u);
+}
+
+TEST(vfp_flush_to_zero) {
+  Snippet ieee({0xee300a81}, [](Cpu& c) { setS(c, 1, 1); setS(c, 2, 0); });  // denormal + 0
+  CHECK_EQ(S(ieee.cpu(), 0), 1u);
+  Snippet fz({0xeee10a10, 0xee300a81}, [](Cpu& c) { c.r[0] = 1u << 24; setS(c, 1, 1); setS(c, 2, 0); });
+  CHECK_EQ(S(fz.cpu(), 0), 0u);
+}
+
+TEST(vfp_conversions_saturate_and_round) {
+  auto cvt = [](uint32_t enc, float in, uint32_t fpscr = 0) {
+    Snippet s({0xeee10a10, enc}, [&](Cpu& c) { c.r[0] = fpscr; setS(c, 1, fbits(in)); });
+    return S(s.cpu(), 0);
+  };
+  CHECK_EQ(cvt(0xeebd0ae0, 3e9f), 0x7fffffffu);               // vcvt.s32.f32 saturates
+  CHECK_EQ(cvt(0xeebd0ae0, -3e9f), 0x80000000u);
+  CHECK_EQ(cvt(0xeebd0ae0, NAN), 0u);                         // NaN -> 0
+  CHECK_EQ(cvt(0xeebd0ae0, -2.7f), uint32_t(-2));             // truncates
+  CHECK_EQ(cvt(0xeebc0ae0, -1.5f), 0u);                       // vcvt.u32.f32 of negative
+  CHECK_EQ(cvt(0xeebd0a60, 2.5f), 2u);                        // vcvtr: round to nearest even
+  CHECK_EQ(cvt(0xeebd0a60, -2.2f, 2u << 22), uint32_t(-3));   // vcvtr with FPSCR.RMode = towards -inf
+  Snippet i2f({0xeeb80ae0}, [](Cpu& c) { setS(c, 1, uint32_t(-7)); });  // vcvt.f32.s32
+  CHECK_EQ(S(i2f.cpu(), 0), fbits(-7.0f));
+  Snippet fix({0xeebe0acc}, [](Cpu& c) { setS(c, 0, fbits(1.75f)); });  // vcvt.s32.f32 s0, s0, #8
+  CHECK_EQ(S(fix.cpu(), 0), 448u);
+  Snippet s2d({0xeeb70ac1}, [](Cpu& c) { setS(c, 2, fbits(0.1f)); });   // vcvt.f64.f32 d0, s2
+  CHECK_EQ(s2d.cpu().d[0], dbits(double(0.1f)));
+  Snippet d2s({0xeeb70bc1}, [](Cpu& c) { c.d[1] = dbits(0.1); });        // vcvt.f32.f64 s0, d1
+  CHECK_EQ(S(d2s.cpu(), 0), fbits(0.1f));
+}
+
+TEST(vfp_compare_and_vmrs) {
+  // vcmp.f32 s0, s1; vmrs APSR_nzcv, fpscr
+  Snippet lt({0xeeb40a60, 0xeef1fa10}, [](Cpu& c) { setS(c, 0, fbits(1.0f)); setS(c, 1, fbits(2.0f)); });
+  CHECK_EQ(lt.cpu().n, 1); CHECK_EQ(lt.cpu().z, 0); CHECK_EQ(lt.cpu().c, 0); CHECK_EQ(lt.cpu().v, 0);
+  Snippet un({0xeeb40a60, 0xeef1fa10}, [](Cpu& c) { setS(c, 0, 0x7fc00000); setS(c, 1, fbits(2.0f)); });
+  CHECK_EQ(un.cpu().n, 0); CHECK_EQ(un.cpu().z, 0); CHECK_EQ(un.cpu().c, 1); CHECK_EQ(un.cpu().v, 1);
+  Snippet eq({0xeeb40a60, 0xeef1fa10}, [](Cpu& c) { setS(c, 0, 0x80000000); setS(c, 1, 0); });  // -0 == +0
+  CHECK_EQ(eq.cpu().z, 1); CHECK_EQ(eq.cpu().c, 1);
+}
+
+TEST(vfp_immediates_fma_half) {
+  Snippet imm({0xeeb70a08, 0xeeb80b00});  // vmov.f32 s0,#1.5 ; vmov.f64 d0,#-2.0 (overwrites s0/s1)
+  CHECK_EQ(imm.cpu().d[0], 0xc000000000000000ull);
+  Snippet imm1({0xeeb70a08});
+  CHECK_EQ(S(imm1.cpu(), 0), 0x3fc00000u);
+  // Fused multiply-add rounds once: (1+2^-12)^2 - (1+2^-11) = 2^-24 exactly; unfused gives 0.
+  Snippet fma({0xeea00a81}, [](Cpu& c) { setS(c, 0, 0xbf801000); setS(c, 1, 0x3f800800); setS(c, 2, 0x3f800800); });
+  CHECK_EQ(S(fma.cpu(), 0), 0x33800000u);
+  Snippet to_half({0xeeb30a60}, [](Cpu& c) { setS(c, 0, 0xdead0000); setS(c, 1, fbits(1.0f)); });  // vcvtb.f16.f32
+  CHECK_EQ(S(to_half.cpu(), 0), 0xdead3c00u);  // only the bottom half changes
+  Snippet big({0xeeb30a60}, [](Cpu& c) { setS(c, 1, fbits(65504.0f)); });
+  CHECK_EQ(S(big.cpu(), 0) & 0xffff, 0x7bffu);
+  Snippet tiny({0xeeb30a60}, [](Cpu& c) { setS(c, 1, fbits(1e-7f)); });  // half denormal
+  CHECK_EQ(S(tiny.cpu(), 0) & 0xffff, 0x0002u);
+  Snippet from_half({0xeeb20a60}, [](Cpu& c) { setS(c, 1, 0xc000); });  // vcvtb.f32.f16
+  CHECK_EQ(S(from_half.cpu(), 0), fbits(-2.0f));
+}
+
+TEST(vfp_register_transfers) {
+  Snippet a({0xec410b10}, [](Cpu& c) { c.r[0] = 0x11111111; c.r[1] = 0x22222222; });
+  CHECK_EQ(a.cpu().d[0], 0x2222222211111111ull);
+  Snippet b({0xec510b10}, [](Cpu& c) { c.d[0] = 0x4444444433333333ull; });  // vmov r0, r1, d0
+  CHECK_EQ(b.cpu().r[0], 0x33333333u); CHECK_EQ(b.cpu().r[1], 0x44444444u);
+  Snippet s0({0xee000a10, 0xee100a10}, [](Cpu& c) { c.r[0] = 0xabcdef01; });  // vmov s0,r0; vmov r0,s0
+  CHECK_EQ(S(s0.cpu(), 0), 0xabcdef01u);
+  Snippet ld({0xed920b02}, [](Cpu& c) { c.r[2] = kData; }, 0);  // vldr d0, [r2, #8]
+  ld.p.mem.write<uint64_t>(kData + 8, 0x0123456789abcdefull);
+  step(ld.p);
+  CHECK_EQ(ld.cpu().d[0], 0x0123456789abcdefull);
+  // vpush {d8,d9}; vpop {d8,d9}
+  Snippet pp({0xed2d8b04, 0xecbd8b04}, [](Cpu& c) { c.d[8] = 8; c.d[9] = 9; });
+  CHECK_EQ(pp.cpu().r[13], kStackTop);
+  CHECK_EQ(pp.p.mem.read<uint64_t>(kStackTop - 16), 8u);
+  CHECK_EQ(pp.p.mem.read<uint64_t>(kStackTop - 8), 9u);
+}
+
+// ---- NEON -------------------------------------------------------------------
+
+TEST(neon_integer_and_saturation) {
+  Snippet add({0xf2020844}, [](Cpu& c) {  // vadd.i8 q0, q1, q2
+    c.d[2] = 0x0102030405060708ull; c.d[3] = 0xff00ff00ff00ff00ull;
+    c.d[4] = 0x1010101010101010ull; c.d[5] = 0x0101010101010101ull;
+  });
+  CHECK_EQ(add.cpu().d[0], 0x1112131415161718ull);
+  CHECK_EQ(add.cpu().d[1], 0x0001000100010001ull);
+  Snippet qadd({0xf3010012}, [](Cpu& c) { c.d[1] = 0xf0f0f0f0f0f0f0f0ull; c.d[2] = 0x2020202020202020ull; });
+  CHECK_EQ(qadd.cpu().d[0], 0xffffffffffffffffull);  // vqadd.u8 saturates...
+  CHECK_EQ(qadd.cpu().fpscr >> 27 & 1, 1u);          // ...and sets FPSCR.QC
+  Snippet imm({0xf387025f});  // vmov.i32 q0, #0xff00
+  CHECK_EQ(imm.cpu().d[0], 0x0000ff000000ff00ull); CHECK_EQ(imm.cpu().d[1], 0x0000ff000000ff00ull);
+  Snippet lane({0xeed00b70}, [](Cpu& c) { c.d[0] = 0x00000000f1000000ull; });  // vmov.u8 r0, d0[3]
+  CHECK_EQ(lane.cpu().r[0], 0xf1u);
+  Snippet dup({0xeea00b30}, [](Cpu& c) { c.r[0] = 0x1234abcd; });  // vdup.16 q0, r0
+  CHECK_EQ(dup.cpu().d[0], 0xabcdabcdabcdabcdull); CHECK_EQ(dup.cpu().d[1], 0xabcdabcdabcdabcdull);
+  Snippet shrn({0xf28c0812}, [](Cpu& c) { c.d[2] = 0x0ff0123400100abcull; c.d[3] = 0; });  // vshrn.i16 d0,q1,#4
+  CHECK_EQ(shrn.cpu().d[0], 0x00000000ff2301abull);
+  Snippet mull({0xf3820c03}, [](Cpu& c) { c.d[2] = 0xff02; c.d[3] = 0xff03; });  // vmull.u8 q0, d2, d3
+  CHECK_EQ(mull.cpu().d[0], 0x00000000fe010006ull);
+}
+
+TEST(neon_float_estimates) {
+  Snippet r({0xf3bb0501}, [](Cpu& c) { c.d[1] = uint64_t(fbits(1.0f)) | uint64_t(fbits(4.0f)) << 32; });  // vrecpe.f32
+  CHECK_EQ(uint32_t(r.cpu().d[0]), 0x3f7f8000u);          // 0.998046875, as on hardware
+  CHECK_EQ(uint32_t(r.cpu().d[0] >> 32), 0x3e7f8000u);    // ~0.25
+  Snippet q({0xf3bb0581}, [](Cpu& c) { c.d[1] = uint64_t(fbits(1.0f)) | uint64_t(fbits(4.0f)) << 32; });  // vrsqrte.f32
+  CHECK_EQ(uint32_t(q.cpu().d[0]), 0x3f7f8000u);
+  CHECK_EQ(uint32_t(q.cpu().d[0] >> 32), 0x3eff8000u);    // ~0.5
+}
+
+TEST(neon_loads_and_permutes) {
+  Snippet ld({0xf4220a0d}, [](Cpu& c) { c.r[2] = kData; }, 0);  // vld1.8 {d0,d1}, [r2]!
+  for (int i = 0; i < 16; ++i) ld.p.mem.write<uint8_t>(kData + uint32_t(i), uint8_t(i));
+  step(ld.p);
+  CHECK_EQ(ld.cpu().d[0], 0x0706050403020100ull); CHECK_EQ(ld.cpu().d[1], 0x0f0e0d0c0b0a0908ull);
+  CHECK_EQ(ld.cpu().r[2], kData + 16);
+  Snippet ld3({0xf422040f}, [](Cpu& c) { c.r[2] = kData; }, 0);  // vld3.8 {d0,d1,d2}, [r2]
+  for (int i = 0; i < 24; ++i) ld3.p.mem.write<uint8_t>(kData + uint32_t(i), uint8_t(i));
+  step(ld3.p);
+  CHECK_EQ(ld3.cpu().d[0], 0x15120f0c09060300ull);  // elements 0, 3, 6, ...
+  CHECK_EQ(ld3.cpu().d[1], 0x1613100d0a070401ull);
+  CHECK_EQ(ld3.cpu().d[2], 0x1714110e0b080502ull);
+  Snippet ext({0xf2b20344}, [](Cpu& c) {  // vext.8 q0, q1, q2, #3
+    c.d[2] = 0x0706050403020100ull; c.d[3] = 0x0f0e0d0c0b0a0908ull;
+    c.d[4] = 0x1716151413121110ull; c.d[5] = 0x1f1e1d1c1b1a1918ull;
+  });
+  CHECK_EQ(ext.cpu().d[0], 0x0a09080706050403ull); CHECK_EQ(ext.cpu().d[1], 0x1211100f0e0d0c0bull);
+  Snippet tbl({0xf3b20904}, [](Cpu& c) {  // vtbl.8 d0, {d2,d3}, d4
+    c.d[2] = 0x0706050403020100ull; c.d[3] = 0x0f0e0d0c0b0a0908ull;
+    c.d[4] = 0x00ff100f0e010203ull;  // 0x10 and 0xff are out of range -> 0
+  });
+  CHECK_EQ(tbl.cpu().d[0], 0x0000000f0e010203ull);
+  Snippet zip({0xf3b20181}, [](Cpu& c) { c.d[0] = 0x0706050403020100ull; c.d[1] = 0x1716151413121110ull; });
+  CHECK_EQ(zip.cpu().d[0], 0x1303120211011000ull); CHECK_EQ(zip.cpu().d[1], 0x1707160615051404ull);
 }
 
 }  // namespace

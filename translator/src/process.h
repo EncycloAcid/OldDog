@@ -18,6 +18,11 @@ struct Cpu {
   uint32_t tpidruro = 0;  // TLS pointer read via `mrc p15, 0, rX, c13, c0, 3`
   uint32_t tpidrurw = 0;  // user read/write thread register (c13, c0, 2)
 
+  // VFP/NEON: 32 doubleword registers. S[2n], S[2n+1] are the low and high
+  // halves of D[n]; Q[n] is D[2n] (low) and D[2n+1] (high).
+  uint64_t d[32] = {};
+  uint32_t fpscr = 0;  // Linux starts processes with all-zero FPSCR (round to nearest, no flush)
+
   // Exclusive monitor for LDREX/STREX.
   bool excl_valid = false;
   uint32_t excl_addr = 0;

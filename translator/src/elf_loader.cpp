@@ -33,12 +33,14 @@ enum : uint32_t {
   AT_PLATFORM = 15, AT_HWCAP = 16, AT_CLKTCK = 17, AT_SECURE = 23, AT_RANDOM = 25,
   AT_HWCAP2 = 26, AT_EXECFN = 31,
 };
-// What we advertise to the guest. Keep in sync with what the interpreter
-// implements: we claim VFP/NEON only once they work.
+// What we advertise to the guest (a Cortex-A15-class CPU). Keep in sync with
+// what the interpreter implements.
 constexpr uint32_t kHwcap = (1 << 1) /* HALF */ | (1 << 2) /* THUMB */ |
-                            (1 << 4) /* FAST_MULT */ | (1 << 7) /* EDSP */ |
-                            (1 << 15) /* TLS */ | (1 << 17) /* IDIVA */ |
-                            (1 << 18) /* IDIVT */;
+                            (1 << 4) /* FAST_MULT */ | (1 << 6) /* VFP */ |
+                            (1 << 7) /* EDSP */ | (1 << 12) /* NEON */ |
+                            (1 << 13) /* VFPv3 */ | (1 << 15) /* TLS */ |
+                            (1 << 16) /* VFPv4 */ | (1 << 17) /* IDIVA */ |
+                            (1 << 18) /* IDIVT */ | (1 << 19) /* VFPD32 */;
 
 }  // namespace
 

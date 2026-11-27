@@ -53,8 +53,8 @@ library boundaries, where 32-bit structures are converted to 64-bit ones.
 |---|---|---|
 | 1 | A32 integer interpreter, ELF loader, Linux syscalls, differential test harness | **done** |
 | 2 | Thumb-2 decoder (16- and 32-bit encodings, IT blocks, CBZ, TBB/TBH, ARM⇄Thumb interworking) | **done** |
-| 3 | VFPv3 + NEON (nearly every game uses floating point) | next |
-| 4 | Guest dynamic linker: load `.so` files, relocations, run AOSP's 32-bit bionic as guest code | |
+| 3 | VFPv4 + NEON: scalar float/double, fused multiply-add, conversions, all integer/float/permute/shift NEON groups, structure loads/stores | **done** |
+| 4 | Guest dynamic linker: load `.so` files, relocations, run AOSP's 32-bit bionic as guest code | next |
 | 5 | JNI bridge: host ART calls `JNI_OnLoad` and native methods in guest code; guest calls `JNIEnv` functions on the host | |
 | 6 | Graphics/audio/input thunks: EGL, GLES 1/2/3, `ANativeActivity`, OpenSL ES | |
 | 7 | Threads (`clone`), signals, futexes for real | |
@@ -74,8 +74,18 @@ and exits with the same status. Different modes and optimisation levels make the
 emit different instruction mixes (IT blocks, `cbz` and `tbb`/`tbh` in Thumb;
 `smmul` for division by constants, `ubfx`, `usat`, `ldrd` and so on) from the same source.
 
+`float.c` puts every pair of special values (zeros, infinities, NaNs,
+denormals, extremes) through each VFP operation. NaNs are folded to one value
+before comparing, because NaN signs and payloads legitimately differ between
+x86 and ARM. `neon.c` calls about 150 NEON intrinsics on random and edge-case
+inputs, and the host build runs a plain-C reference for each one. Its first
+part is ordinary C loops that the guest compiler auto-vectorises.
+
 `tests/unit_tests.cpp` covers flag and edge-case semantics instruction by
-instruction. The encodings come from `llvm-mc -show-encoding`.
+instruction. That includes the ARM-specific floating-point rules the
+differential tests can't see: the positive default NaN, signalling-NaN
+priority, flush-to-zero, and the exact `vrecpe`/`vrsqrte` values hardware
+returns. The encodings come from `llvm-mc -show-encoding`.
 
 When adding an instruction: add a unit test, then make sure some guest program
 exercises it at one of the optimisation levels.
@@ -97,8 +107,11 @@ build can target ARM.
 
 ## Known gaps
 
-- **No VFP or NEON yet.** The interpreter stops with a clear "undefined:
-  … (planned)" message naming the instruction class, PC and encoding.
+- **Floating-point exception flags** (FPSCR IOC/DZC/OFC/UFC/IXC) are not
+  accumulated. FPSCR.QC (NEON saturation), rounding modes, flush-to-zero and
+  default-NaN all work.
+- **VFP short-vector mode** (FPSCR.LEN/STRIDE, deprecated) is refused. Linux never enables it.
+- **Half-precision conversions** always round to nearest.
 - **Single-threaded only.** `futex` waits return `EAGAIN`, and signals are accepted
   but never delivered.
 - **Static executables only** (milestone 4).
