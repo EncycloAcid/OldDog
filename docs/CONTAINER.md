@@ -64,14 +64,47 @@ and its prebuilt libraries:
 We only read Twoyi's code and binaries to learn how it works. OldDog's
 implementation is our own; no Twoyi code is copied.
 
+## olddog-box: the first piece, working
+
+`container/src/box.c` runs a native Android system's programs from a rootfs
+directory, unprivileged:
+
+* **Seccomp path redirection.** A seccomp filter traps every path-taking syscall
+  (open, stat, exec, readlink, connect to Unix sockets, ...) to `SIGSYS`. The
+  handler resolves the path inside the root, following symlinks itself, so
+  `/system/bin/linker64 → /apex/...` stays inside, and then makes the call.
+  `/proc`, `/sys` and most of `/dev` stay the host's. The box's own calls carry a
+  magic value in the unused sixth argument register, which the filter allows.
+* **User-space exec.** It loads the guest program and Android's own `linker64`
+  and builds the initial stack (forwarding the host's vDSO and HWCAPs). Guest
+  `execve` re-runs the box, whose filter is inherited. It has no libc, because
+  the guest's bionic owns the TLS register.
+* **Its own SIGSYS stays installed.** Android installs crash handlers for
+  `SIGSYS`; the box remembers the guest's handler instead, and keeps `SIGSYS`
+  unblockable.
+
+Tested on the development machine with Google's **x86_64** Android 10 GSI
+(`container/tests/smoke.sh`: 11/11). The same source builds for aarch64.
+
+| Same static binary | host | container |
+|---|---|---|
+| 400 M iterations of pure computation | 0.51 s | 0.50 s (native) |
+| 200,000 `stat()` calls (trapped) | 0.31 µs each | 2.40 µs each |
+| process start (guest `exec`) | ~1.1 ms | ~4 ms |
+
+Computation runs at native speed; only path syscalls pay the trap. On kernels
+5.6 and later (most current phones), `openat2(RESOLVE_IN_ROOT)` can do the
+in-root resolution in the kernel, which should remove most of that cost.
+
 ## Plan
 
 1. **ROM downloads:** catalog, verified downloads, custom links. **Done (app).**
-2. **Rootfs from a GSI:** extract `system.img` (ext4) into the app's data
-   directory and add OldDog's overlay (init scripts, HALs, properties).
-3. **Starting processes:** a user-space loader for the guest's binaries, plus
-   path redirection to the rootfs. Use seccomp `SECCOMP_RET_TRAP` where the
-   guest can't be patched.
+2. **Rootfs from a GSI:** extract `system.img` (ext4) and its APEXes. **Done
+   as a dev tool** (`container/tools/gsi-to-rootfs.sh`); the app needs its own
+   ext4 reader. Then add OldDog's overlay (init scripts, HALs, properties).
+3. **Starting processes:** user-space loader plus seccomp path redirection.
+   **Working** (olddog-box). Next: `openat2` fast path, `/proc/self/*`
+   views, and running Android's `init`.
 4. **Binder in user space:** the hardest part, and next to research in
    Twoyi's ROM.
 5. **Graphics:** emugl renderer in the app, goldfish guest GLES and gralloc in
