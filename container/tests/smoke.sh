@@ -28,8 +28,9 @@ check nested_exec "a b c"                                 /system/bin/sh -c 'ech
 check tzdata      "Sun Sep  9 01:46:40 UTC 2001"           /system/bin/date -u -d @1000000000
 check exit_code   "7"                                     /system/bin/sh -c 'sh -c "exit 7"; echo $?'
 # The guest can't take away the container's root directory handle (fd 900):
-# closing it is a no-op, overwriting it is refused, and paths keep resolving.
-check root_fd_close "ro.build.version.release=10" /system/bin/sh -c 'exec 900>&-; grep ro.build.version.release= /system/build.prop'
-check root_fd_dup   "refused ro.build.version.release=10" /system/bin/sh -c '(exec 900</dev/null) 2>/dev/null || printf "refused "; grep ro.build.version.release= /system/build.prop'
+# closing it is a no-op, overwriting it is refused, close_range skips it.
+if [ -x "$ROOT/data/local/tmp/fdtest" ]; then
+  check root_fd "close=0 dup2=-1(EBUSY) close_range=0 paths_ok=1" /data/local/tmp/fdtest
+fi
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

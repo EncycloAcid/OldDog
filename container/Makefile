@@ -16,6 +16,7 @@ build/olddog-box-arm64: src/box.c
 
 # Needs a rootfs made by tools/gsi-to-rootfs.sh from an x86_64 GSI.
 test: build/olddog-box
+	gcc -O2 -static -o $(ROOTFS)/data/local/tmp/fdtest tests/fdtest.c
 	tests/smoke.sh $(ROOTFS)
 
 clean:

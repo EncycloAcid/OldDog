@@ -62,7 +62,7 @@ directory, unprivileged:
   unblockable.
 
 Tested on the development machine with Google's **x86_64** Android 10 GSI
-(`container/tests/smoke.sh`: 13/13). The same source builds for aarch64.
+(`container/tests/smoke.sh`: 12/12). The same source builds for aarch64.
 
 | Same static binary | host | container |
 |---|---|---|
@@ -89,8 +89,8 @@ so a guest that closes all its descriptors can't break path resolution.
 3. **Starting processes:** user-space loader plus seccomp path redirection.
    **Working** (olddog-box). Next: `openat2` fast path, `/proc/self/*`
    views, and running Android's `init`.
-4. **Binder in user space:** the hardest part, and next to research in
-   Twoyi's ROM.
+4. **Binder in user space:** the hardest part. Emulate the binder driver's
+   protocol (from AOSP's open-source libbinder) for the guest's processes.
 5. **Graphics:** a renderer in the app fed by guest GLES/gralloc HALs over
    shared memory and sockets (AOSP's emulator graphics stack is one
    open-source option to build on).
