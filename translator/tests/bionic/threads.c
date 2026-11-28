@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Real pthreads on bionic: every guest thread runs on its own host thread,
 // so these only pass if guest atomics, futexes and per-thread state are right.
-#include "bionic.h"
+#include "bionic.h"  // translator/guest/bionic.h
 
 // 1. Lock-free counter: __sync_fetch_and_add compiles to an LDREX/STREX loop.
 static volatile int atomic_counter;

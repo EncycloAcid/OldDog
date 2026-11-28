@@ -19,7 +19,13 @@ bool step(Process& p);
 // Each guest thread runs on its own host thread.
 void run(Process& p);
 
+// Runs a guest thread until a host->guest call returns (Process::returning)
+// or the thread stops. Used by GuestRuntime::call; may be nested.
+void run_until_return(Process& p);
+
 // The guest thread running on the calling host thread, if any.
 Process* current_thread();
+// Makes p the guest thread for the calling host thread; returns the old one.
+Process* set_current_thread(Process* p);
 
 }  // namespace olddog

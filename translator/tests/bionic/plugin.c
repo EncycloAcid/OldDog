@@ -2,7 +2,7 @@
 // A shared library loaded with dlopen, the way Java's System.loadLibrary
 // loads a game's native code. It has a constructor, uses libm and calls back
 // into its host.
-#include "bionic.h"
+#include "bionic.h"  // translator/guest/bionic.h
 
 static int loaded;
 __attribute__((constructor)) static void on_load(void) { loaded = 1; }

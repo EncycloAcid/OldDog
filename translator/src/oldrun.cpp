@@ -22,24 +22,6 @@ extern char** environ;
 
 namespace {
 
-// Turns host segfaults inside the guest address space into a guest signal
-// (if the guest handles it) or a readable report.
-void on_fault(int sig, siginfo_t* info, void*) {
-  olddog::Process* t = olddog::current_thread();
-  if (t && t->mem.contains_host(info->si_addr)) {
-    auto guest_addr = uint32_t(static_cast<uint8_t*>(info->si_addr) - t->mem.base());
-    if (olddog::queue_guest_fault(*t, sig, guest_addr)) siglongjmp(t->signals.fault_jmp, 1);
-    char buf[160];
-    int n = std::snprintf(buf, sizeof buf,
-                          "oldrun: guest memory fault: address 0x%08" PRIx32 " at pc=0x%08" PRIx32 "\n",
-                          guest_addr, t->cpu.r[15]);
-    (void)!write(2, buf, size_t(n));
-    _exit(128 + sig);
-  }
-  signal(sig, SIG_DFL);
-  raise(sig);
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -74,11 +56,7 @@ int main(int argc, char** argv) {
   p->root = root;
   p->runner = absolute("/proc/self/exe");
 
-  struct sigaction sa {};
-  sa.sa_sigaction = on_fault;
-  sa.sa_flags = SA_SIGINFO | SA_NODEFER;  // we may longjmp out of the handler
-  sigaction(SIGSEGV, &sa, nullptr);
-  sigaction(SIGBUS, &sa, nullptr);
+  olddog::install_fault_handler();
 
   std::vector<std::string> guest_argv(argv + i, argv + argc);
   // Absolute but with symlinks kept: multi-call binaries like toybox pick

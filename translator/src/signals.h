@@ -46,6 +46,10 @@ struct GuestSignals {
 // the sigreturn trampolines used when a handler has no SA_RESTORER.
 void map_vectors_page(Process& p);
 
+// Installs the host SIGSEGV/SIGBUS handler that turns faults inside guest
+// memory into guest signals (or a readable report). Call once per process.
+void install_fault_handler();
+
 // Tells the signal layer which guest thread runs on the calling host thread.
 void set_signal_thread(Process* p);
 

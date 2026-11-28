@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Loads plugin.so with dlopen/dlsym, as the game loader will load a game's .so.
-#include "bionic.h"
+#include "bionic.h"  // translator/guest/bionic.h
 
 static void cb(const char* msg) { printf("host got: %s\n", msg); }
 

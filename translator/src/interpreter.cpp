@@ -10,6 +10,7 @@
 
 #include <cinttypes>
 #include <csetjmp>
+#include <cstring>
 #include <cstdio>
 #include <string>
 
@@ -510,6 +511,11 @@ class Exec {
     // The syscall sees the post-instruction PC, as on real hardware.
     cpu_.r[15] = next_;
     branched_ = true;
+    // `svc #0xd0xxxx` (ARM state) is a call to a host service, not the kernel.
+    if (!cpu_.thumb && (ins_ & 0x00ff0000) == 0x00d00000 && p_.shared->thunk_handler) {
+      p_.shared->thunk_handler(p_, ins_ & 0xffff);
+      return;
+    }
     handle_syscall(p_);
   }
 
@@ -1354,18 +1360,31 @@ thread_local Process* t_current = nullptr;
 
 Process* current_thread() { return t_current; }
 
-void run(Process& p) {
-  t_current = &p;
-  set_signal_thread(&p);
+Process* set_current_thread(Process* p) {
+  Process* prev = t_current;
+  t_current = p;
+  set_signal_thread(p);
+  return prev;
+}
+
+namespace {
+
+// The interpreter loop, shared by run() and run_until_return().
+void loop(Process& p, bool until_return) {
   Exec cpu(p);
   GuestSignals& s = p.signals;
+  // Nested loops (host->guest calls made from inside a host service) keep
+  // the outer loop's fault landing pad intact.
+  sigjmp_buf outer;
+  const bool outer_armed = s.fault_jmp_armed;
+  std::memcpy(&outer, &s.fault_jmp, sizeof outer);
   // A guest memory fault the guest handles (SIGSEGV/SIGBUS) longjmps back
   // here from the host signal handler. The faulting instruction didn't
   // complete: r15 still points at it, as the handler expects.
   sigsetjmp(s.fault_jmp, 1);
   s.fault_jmp_armed = true;
   for (;;) {
-    while (p.running()) {
+    while (p.running() && !(until_return && p.returning)) {
       if (signal_deliverable(s)) {
         deliver_pending_signal(p);
         if (!p.running()) break;
@@ -1375,7 +1394,17 @@ void run(Process& p) {
     if (p.stop == StopReason::kUndefined && queue_guest_sigill(p)) continue;
     break;
   }
-  s.fault_jmp_armed = false;
+  std::memcpy(&s.fault_jmp, &outer, sizeof outer);
+  s.fault_jmp_armed = outer_armed;
 }
+
+}  // namespace
+
+void run(Process& p) {
+  set_current_thread(&p);
+  loop(p, false);
+}
+
+void run_until_return(Process& p) { loop(p, true); }
 
 }  // namespace olddog

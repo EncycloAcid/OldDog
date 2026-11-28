@@ -1,0 +1,21 @@
+  [java] JNI_OnLoad: env version 10006, same VM 1
+JNI_OnLoad returned 0x10006
+registered natives: nativeAdd(II)I nativeGreet(Ljava/lang/String;)Ljava/lang/String; nativeSum([I)J nativeScale(FD)D nativeObjects()V nativeThread()I
+nativeAdd(40, 2) = 42
+nativeGreet("wörld") = Hello, wörld! (5 chars, 6 bytes)
+nativeSum([1,2,3,4,5]) = 15, array now [2,4,6,8,10]
+  [java] mix via varargs = 4294967295.75, via va_list = 167.00
+nativeScale(1.5f, 2.25) = 3.375
+  [java] object: bump -> 15, 115; score field -> 116; long field -> 123456789abc
+  [java] instanceof Game: 1, same class: 1
+  [java] static NAME = OldDog
+  [java] arrays: words[1] = tricks, floats[1..2] = -2.00 0.25
+  [java] exception pending: 1, object: yes, cleared: 1
+  [java] frames: survivor; ref types local=1 global=2; monitor 0/0
+  [java] direct buffer: same address 1, capacity 64
+nativeObjects left a pending exception: java/lang/RuntimeException: thrown from native code
+  [java] hello from a guest thread (GetEnv before attach: -2)
+nativeThread() = 1
+Java_com_olddog_Game_nativeVersion() = 7
+threads that attached to the VM: 1
+unimplemented JNI calls: 0

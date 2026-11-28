@@ -2,6 +2,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -67,6 +68,10 @@ struct SharedState {
   GuestSignals::Info info[65];
   volatile uint64_t pending = 0;
 
+  // Host services: `svc #0xd0xxxx` in ARM code calls thunk_handler(thread, xxxx)
+  // instead of the kernel (see runtime.h). Unset for plain programs.
+  std::function<void(Process&, uint32_t)> thunk_handler;
+
   // Threads. The process ends when the last one exits.
   std::mutex threads_lock;
   std::condition_variable threads_done;
@@ -112,6 +117,7 @@ struct Process {
   int exit_code = 0;
   std::string stop_message;
   uint64_t instructions = 0;
+  bool returning = false;  // a host->guest call reached its return thunk
 
   bool running() const { return stop == StopReason::kRunning; }
   void halt(StopReason why, std::string msg) {

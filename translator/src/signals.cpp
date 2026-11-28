@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -199,6 +200,31 @@ void setup_frame(Process& p, int sig) {
 }  // namespace
 
 void set_signal_thread(Process* p) { t_thread = p; }
+
+namespace {
+void on_host_fault(int sig, siginfo_t* info, void*) {
+  Process* t = t_thread;
+  if (t && t->mem.contains_host(info->si_addr)) {
+    auto guest_addr = uint32_t(static_cast<uint8_t*>(info->si_addr) - t->mem.base());
+    if (queue_guest_fault(*t, sig, guest_addr)) siglongjmp(t->signals.fault_jmp, 1);
+    char buf[160];
+    int n = snprintf(buf, sizeof buf, "oldrun: guest memory fault: address 0x%08x at pc=0x%08x\n", guest_addr,
+                     t->cpu.r[15]);
+    (void)!write(2, buf, size_t(n));
+    _exit(128 + sig);
+  }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+}  // namespace
+
+void install_fault_handler() {
+  struct sigaction sa {};
+  sa.sa_sigaction = on_host_fault;
+  sa.sa_flags = SA_SIGINFO | SA_NODEFER;  // we may longjmp out of the handler
+  sigaction(SIGSEGV, &sa, nullptr);
+  sigaction(SIGBUS, &sa, nullptr);
+}
 
 void map_vectors_page(Process& p) {
   g_shared = p.shared.get();

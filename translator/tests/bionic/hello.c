@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // A program built against Android's real bionic: stdio, malloc, qsort,
 // floating-point formatting and parsing, libm, environment, atexit.
-#include "bionic.h"
+#include "bionic.h"  // translator/guest/bionic.h
 
 static int cmp(const void* a, const void* b) { return *(const int*)a - *(const int*)b; }
 static void bye(void) { printf("atexit handler ran\n"); }

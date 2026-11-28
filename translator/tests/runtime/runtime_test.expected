@@ -1,0 +1,6 @@
+guest runtime up
+missing library: not found (ok)
+plugin_add(40, 2) = 42
+plugin_hypot(3, 4) = 5.0
+host thunk got: called back from the plugin
+parallel results: 200 400 600 800

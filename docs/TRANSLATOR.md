@@ -56,8 +56,8 @@ library boundaries, where 32-bit structures are converted to 64-bit ones.
 | 3 | VFPv4 + NEON: scalar float/double, fused multiply-add, conversions, all integer/float/permute/shift NEON groups, structure loads/stores | **done** |
 | 4a | Real Android userspace as guest code: Android 7.0's own `linker`, `libc.so`, `toybox` and `mksh` running under `oldrun` (PT_INTERP loading, guest root, ~80 syscalls, fork/exec/wait, pipes, Linux-compatible signal frames, kuser helpers) | **done** |
 | 4b | Our own guest programs linked against the real bionic (softfp `armeabi-v7a` ABI, no NDK needed), and `dlopen`/`dlsym` of a JNI-style shared library | **done** |
-| 5 | JNI bridge: host ART calls `JNI_OnLoad` and native methods in guest code; guest calls `JNIEnv` functions on the host | next |
-| 6 | Graphics/audio/input thunks: EGL, GLES 1/2/3, `ANativeActivity`, OpenSL ES | |
+| 5 | JNI bridge: `GuestRuntime` (host→guest calls, guest→host thunks, guest loader, borrowed bionic threads) and `JniBridge` (all 233 `JNIEnv` slots and the `JavaVM` interface, with about 200 implemented; handle and ID tables, local frames, varargs/`va_list`/`jvalue` decoding, strings and arrays through a guest-visible heap, direct buffers). Tested against a fake host VM | **done** |
+| 6 | Graphics/audio/input thunks: EGL, GLES 1/2/3, `ANativeActivity`, OpenSL ES | next |
 | 7 | Threads: each guest thread is a host thread over shared guest memory; host futexes on guest memory; `LDREX`/`STREX` as host compare-and-swap; per-thread signals (`tgkill`), `CLONE_CHILD_CLEARTID`, `exit` vs `exit_group` | **done** |
 | 8 | ARM64 code generation: ahead-of-time recompilation at install time and/or a JIT, with the interpreter as fallback; block chaining, code-cache invalidation | |
 | 9 | Hook into the app: OldDog hosts the game's dex and routes its 32-bit libraries through the translator | |
@@ -108,6 +108,21 @@ tools/fetch-android-sysroot.sh build/sysroot
 ```
 
 The `android_*` tests run automatically whenever `build/sysroot` exists.
+
+## Host ⇄ guest calls
+
+`GuestRuntime` (`src/runtime.h`) is how host code talks to a guest Android
+process. It starts the real linker with `guest/loader.c`, which reports
+`dlopen`/`dlsym` and then creates guest threads (real bionic pthreads with
+proper TLS) on request. A host thread calling into the guest borrows one of
+these and runs the interpreter on it. Guest code calls host services through
+`svc #0xd0xxxx` stubs ("thunks"), which the interpreter routes to C++
+callbacks.
+
+`JniBridge` (`src/jni_bridge.h`) builds a guest-side `JavaVM` and per-thread
+`JNIEnv`s whose 233 function slots are thunks into a `HostJni` interface. The
+app will implement that with ART's real `JNIEnv`. `tests/jni` drives a game-style
+JNI library against a fake VM written in C++.
 
 ## Running it
 

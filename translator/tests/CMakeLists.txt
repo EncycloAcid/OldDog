@@ -36,25 +36,52 @@ if(EXISTS "${OLDDOG_SYSROOT}/system/bin/linker")
   find_program(OLDDOG_ANDROID_CLANG NAMES clang clang-18 clang-17 clang-16)
   if(OLDDOG_ANDROID_CLANG)
     set(B ${CMAKE_CURRENT_SOURCE_DIR}/bionic)
+    set(G ${PROJECT_SOURCE_DIR}/guest)
     set(OUT ${OLDDOG_SYSROOT}/data/local/tmp/olddog)
     set(ACF --target=armv7a-linux-androideabi24 -mcpu=cortex-a15 -mthumb -O2 -fPIC -ffreestanding -fno-builtin
-            -fno-stack-protector -nostdlib -fuse-ld=lld -L${OLDDOG_SYSROOT}/system/lib
+            -fno-stack-protector -nostdlib -fuse-ld=lld -L${OLDDOG_SYSROOT}/system/lib -I${G}
             -Wl,--dynamic-linker=/system/bin/linker)
     add_custom_command(OUTPUT ${OUT}/hello
       COMMAND ${CMAKE_COMMAND} -E make_directory ${OUT}
-      COMMAND ${OLDDOG_ANDROID_CLANG} ${ACF} -fPIE -pie -o ${OUT}/hello ${B}/crt.c ${B}/hello.c -lc -lm
-      DEPENDS ${B}/crt.c ${B}/hello.c ${B}/bionic.h)
+      COMMAND ${OLDDOG_ANDROID_CLANG} ${ACF} -fPIE -pie -o ${OUT}/hello ${G}/crt.c ${B}/hello.c -lc -lm
+      DEPENDS ${G}/crt.c ${B}/hello.c ${G}/bionic.h)
     add_custom_command(OUTPUT ${OUT}/libplugin.so
       COMMAND ${CMAKE_COMMAND} -E make_directory ${OUT}
       COMMAND ${OLDDOG_ANDROID_CLANG} ${ACF} -shared -o ${OUT}/libplugin.so ${B}/plugin.c -lc -lm
-      DEPENDS ${B}/plugin.c ${B}/bionic.h)
+      DEPENDS ${B}/plugin.c ${G}/bionic.h)
     add_custom_command(OUTPUT ${OUT}/dl
-      COMMAND ${OLDDOG_ANDROID_CLANG} ${ACF} -fPIE -pie -o ${OUT}/dl ${B}/crt.c ${B}/dl.c -lc -ldl
-      DEPENDS ${B}/crt.c ${B}/dl.c ${B}/bionic.h ${OUT}/libplugin.so)
+      COMMAND ${OLDDOG_ANDROID_CLANG} ${ACF} -fPIE -pie -o ${OUT}/dl ${G}/crt.c ${B}/dl.c -lc -ldl
+      DEPENDS ${G}/crt.c ${B}/dl.c ${G}/bionic.h ${OUT}/libplugin.so)
     add_custom_command(OUTPUT ${OUT}/threads
-      COMMAND ${OLDDOG_ANDROID_CLANG} ${ACF} -fPIE -pie -o ${OUT}/threads ${B}/crt.c ${B}/threads.c -lc
-      DEPENDS ${B}/crt.c ${B}/threads.c ${B}/bionic.h)
-    add_custom_target(bionic_programs ALL DEPENDS ${OUT}/hello ${OUT}/dl ${OUT}/libplugin.so ${OUT}/threads)
+      COMMAND ${OLDDOG_ANDROID_CLANG} ${ACF} -fPIE -pie -o ${OUT}/threads ${G}/crt.c ${B}/threads.c -lc
+      DEPENDS ${G}/crt.c ${B}/threads.c ${G}/bionic.h)
+    # The guest half of GuestRuntime (ARM state: it uses 24-bit svc immediates).
+    string(REPLACE "-mthumb" "-marm" LOADER_FLAGS "${ACF}")
+    add_custom_command(OUTPUT ${OUT}/olddog-loader
+      COMMAND ${OLDDOG_ANDROID_CLANG} ${LOADER_FLAGS} -fPIE -pie -o ${OUT}/olddog-loader ${G}/crt.c ${G}/loader.c -lc -ldl
+      DEPENDS ${G}/crt.c ${G}/loader.c ${G}/bionic.h)
+    add_custom_target(bionic_programs ALL DEPENDS ${OUT}/hello ${OUT}/dl ${OUT}/libplugin.so ${OUT}/threads
+                      ${OUT}/olddog-loader)
+
+    # A guest JNI library and a host driver with a fake Java VM.
+    set(J ${CMAKE_CURRENT_SOURCE_DIR}/jni)
+    add_custom_command(OUTPUT ${OUT}/libjnigame.so
+      COMMAND ${OLDDOG_ANDROID_CLANG} ${ACF} -shared -o ${OUT}/libjnigame.so ${J}/jnigame.c -lc
+      DEPENDS ${J}/jnigame.c ${J}/jni_min.h ${G}/bionic.h)
+    add_custom_target(jni_guest_lib ALL DEPENDS ${OUT}/libjnigame.so)
+    add_executable(jni_test jni/jni_test.cpp)
+    target_link_libraries(jni_test PRIVATE olddog_translator)
+    add_test(NAME jni_bridge
+      COMMAND ${CMAKE_COMMAND} -DCOMMAND=$<TARGET_FILE:jni_test>
+        "-DARGS=${OLDDOG_SYSROOT};/data/local/tmp/olddog/olddog-loader;/data/local/tmp/olddog/libjnigame.so"
+        -DEXPECT_FILE=${J}/jni_test.expected -P ${CMAKE_CURRENT_SOURCE_DIR}/run_host.cmake)
+
+    add_executable(runtime_test runtime/runtime_test.cpp)
+    target_link_libraries(runtime_test PRIVATE olddog_translator)
+    add_test(NAME runtime_host_calls
+      COMMAND ${CMAKE_COMMAND} -DCOMMAND=$<TARGET_FILE:runtime_test> "-DARGS=${OLDDOG_SYSROOT};/data/local/tmp/olddog/olddog-loader"
+        -DEXPECT_FILE=${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime_test.expected
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/run_host.cmake)
     add_test(NAME android_bionic_threads
       COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:oldrun> -DROOT=${OLDDOG_SYSROOT}
         -DPROGRAM=/data/local/tmp/olddog/threads -DEXPECT_FILE=${B}/threads.expected
