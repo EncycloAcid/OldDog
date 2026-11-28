@@ -48,4 +48,5 @@ dependencies {
     debugImplementation(libs.compose.ui.tooling)
 
     testImplementation(libs.junit)
+    testImplementation(libs.json)  // real org.json for JVM unit tests
 }

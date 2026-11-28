@@ -27,6 +27,10 @@ OldDog app, so the app sees the world it was built for.
 - **Compatibility check:** pick any `.apk` and OldDog reads its manifest and native libraries,
   then tells you whether it runs as-is, needs the engine, or can't run. It explains why in
   plain language.
+- **ROM downloader:** a catalog of Google's official arm64 AOSP generic system images
+  (Android 10–17), verified against their published SHA-256, plus any ROM you add by link.
+  Booting them is the container engine's job, which is in development: see
+  [docs/CONTAINER.md](docs/CONTAINER.md).
 - **Device profile:** shows your phone's API level and CPU ABIs, and whether it still has
   32-bit support.
 - **Translator, milestone 1:** `translator/` runs static 32-bit ARM Linux programs on a 64-bit
