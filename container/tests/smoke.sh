@@ -27,5 +27,9 @@ check write_data  "70a3702fedb1fc7e59956a48e19173a8  /data/local/tmp/smoke" \
 check nested_exec "a b c"                                 /system/bin/sh -c 'echo $(sh -c "echo a") $(sh -c "sh -c \"echo b\"") c'
 check tzdata      "Sun Sep  9 01:46:40 UTC 2001"           /system/bin/date -u -d @1000000000
 check exit_code   "7"                                     /system/bin/sh -c 'sh -c "exit 7"; echo $?'
+# The guest can't take away the container's root directory handle (fd 900):
+# closing it is a no-op, overwriting it is refused, and paths keep resolving.
+check root_fd_close "ro.build.version.release=10" /system/bin/sh -c 'exec 900>&-; grep ro.build.version.release= /system/build.prop'
+check root_fd_dup   "refused ro.build.version.release=10" /system/bin/sh -c '(exec 900</dev/null) 2>/dev/null || printf "refused "; grep ro.build.version.release= /system/build.prop'
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

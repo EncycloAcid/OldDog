@@ -49,7 +49,7 @@ enum {
   NR_newfstatat = 262, NR_unlinkat = 263, NR_renameat = 264, NR_linkat = 265, NR_symlinkat = 266,
   NR_readlinkat = 267, NR_fchmodat = 268, NR_faccessat = 269, NR_utimensat = 280, NR_renameat2 = 316,
   NR_seccomp = 317, NR_getrandom = 318, NR_execveat = 322, NR_statx = 332, NR_faccessat2 = 439,
-  NR_exit_group = 231,
+  NR_exit_group = 231, NR_fcntl = 72, NR_openat2 = 437, NR_dup2 = 33, NR_dup3 = 292, NR_close_range = 436,
 };
 static inline i64 raw6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
   register i64 r10 __asm__("r10") = d, r8 __asm__("r8") = e, r9 __asm__("r9") = f;
@@ -87,7 +87,7 @@ enum {
   NR_exit_group = 94, NR_rt_sigaction = 134, NR_rt_sigprocmask = 135, NR_rt_sigreturn = 139,
   NR_prctl = 167, NR_bind = 200, NR_connect = 203, NR_munmap = 215, NR_execve = 221, NR_mmap = 222,
   NR_mprotect = 226, NR_renameat2 = 276, NR_seccomp = 277, NR_getrandom = 278, NR_execveat = 281,
-  NR_statx = 291, NR_faccessat2 = 439,
+  NR_statx = 291, NR_faccessat2 = 439, NR_fcntl = 25, NR_openat2 = 437, NR_dup3 = 24, NR_close_range = 436,
 };
 static inline i64 raw6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
   register i64 x8 __asm__("x8") = n, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c,
@@ -175,6 +175,55 @@ static char g_self[PATH_MAX];       // host path of olddog-box (for guest execve
 static char g_exe[PATH_MAX];        // guest path of the running program (for /proc/self/exe)
 static u64 g_guest_sigsys[4];       // the guest's own SIGSYS disposition (struct kernel_sigaction)
 
+// ---- fast path: let the kernel resolve inside the root -----------------------------------
+//
+// openat2(rootfd, path, RESOLVE_IN_ROOT) (Linux 5.6+) treats rootfd as "/":
+// absolute symlinks and ".." stay inside it, resolved by the kernel in one
+// call and without races. The slow resolver below is the fallback for older
+// kernels and for calls that need a path string.
+
+struct open_how { u64 flags, mode, resolve; };
+enum { RESOLVE_NO_MAGICLINKS = 0x02, RESOLVE_IN_ROOT = 0x10, O_PATH = 010000000, F_DUPFD_CLOEXEC = 1030,
+       O_CREAT = 0100, O_TMPFILE_BIT = 020000000, ELOOP_ = 40, EBADF = 9 };
+static int g_fast = 1;          // cleared if the kernel has no openat2
+static i64 g_rootfd = -1;
+
+// The root directory stays open at this fd number. The seccomp filter traps
+// close/dup2/dup3/close_range aimed at it, so the guest can't take it away
+// (and no per-call check is needed).
+#define ROOT_FD 900
+
+static i64 rootfd(void) {
+  if (g_rootfd >= 0) return g_rootfd;
+  i64 fd = S3(NR_openat, AT_FDCWD, g_root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) return fd;
+  if (fd != ROOT_FD) {
+    i64 r = S3(NR_dup3, fd, ROOT_FD, O_CLOEXEC);
+    S1(NR_close, fd);
+    if (r < 0) return r;
+  }
+  g_rootfd = ROOT_FD;
+  return g_rootfd;
+}
+
+// Opens an absolute guest path inside the root. Returns -ENOSYS when the
+// fast path can't be used (the caller falls back).
+static i64 fast_open(const char* path, i64 flags, i64 mode) {
+  if (!g_fast) return -38;
+  i64 rfd = rootfd();
+  if (rfd < 0) return -38;
+  struct open_how how;
+  how.flags = (u64)flags;
+  how.mode = (flags & (O_CREAT | O_TMPFILE_BIT)) ? (u64)mode : 0;  // openat2 rejects a stray mode
+  how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
+  i64 fd = S4(NR_openat2, rfd, path, &how, sizeof how);
+  if (fd == -38) g_fast = 0;
+  return fd;
+}
+
+// Can this (dirfd, path) take the fast path? Absolute, inside the root.
+static int fast_ok(i64 dirfd, const char* path);
+
 // ---- paths ------------------------------------------------------------------------------
 
 // Guest paths under these prefixes are the host's own, untranslated.
@@ -186,6 +235,11 @@ static int host_passthrough(const char* g) {
              sprefix(g, "/dev/hwbinder") || sprefix(g, "/dev/vndbinder"));
   }
   return 0;
+}
+
+static int fast_ok(i64 dirfd, const char* path) {
+  (void)dirfd;
+  return g_fast && path && path[0] == '/' && !host_passthrough(path);
 }
 
 // Appends component c (length n) to the guest path p (an absolute path).
@@ -521,15 +575,47 @@ static void on_sigsys(int sig, void* info, void* uc) {
 #define AT1(dfd, path, follow, out) ((x = xlat_at((dfd), (const char*)(path), (follow), (out))) < 0 ? x : x)
 #define FAILED(v) ((v) < 0)
   switch (nr) {
+    case NR_openat2: {
+      // The guest's own openat2: honour its flags, but resolve inside the root.
+      const struct open_how* h = (const struct open_how*)a[2];
+      if (!h || (u64)a[3] < sizeof(struct open_how)) { r = -EINVAL; break; }
+      if (fast_ok(a[0], (const char*)a[1])) {
+        i64 rfd = rootfd();
+        struct open_how how = *h;
+        how.resolve |= RESOLVE_IN_ROOT;
+        r = S4(NR_openat2, rfd, a[1], &how, sizeof how);
+        break;
+      }
+      if (FAILED(x = AT1(a[0], a[1], 1, p1))) { r = x; break; }
+      r = S4(NR_openat2, AT_FDCWD, p1, a[2], a[3]);
+      break;
+    }
     case NR_openat:
+      if (fast_ok(a[0], (const char*)a[1]) && (r = fast_open((const char*)a[1], a[2], a[3])) != -38) break;
       if (FAILED(x = AT1(a[0], a[1], !(a[2] & O_NOFOLLOW), p1))) { r = x; break; }
       r = x == 1 ? S4(NR_openat, a[0], a[1], a[2], a[3]) : S4(NR_openat, AT_FDCWD, p1, a[2], a[3]);
       break;
     case NR_newfstatat:
+      if (fast_ok(a[0], (const char*)a[1])) {
+        i64 fd = fast_open((const char*)a[1], O_PATH | ((a[3] & AT_SYMLINK_NOFOLLOW) ? O_NOFOLLOW : 0), 0);
+        if (fd != -38) {
+          r = fd < 0 ? fd : S4(NR_newfstatat, fd, "", a[2], AT_EMPTY_PATH);
+          if (fd >= 0) S1(NR_close, fd);
+          break;
+        }
+      }
       if (FAILED(x = AT1(a[0], a[1], !(a[3] & AT_SYMLINK_NOFOLLOW), p1))) { r = x; break; }
       r = x == 1 ? S4(NR_newfstatat, a[0], a[1], a[2], a[3]) : S4(NR_newfstatat, AT_FDCWD, p1, a[2], a[3]);
       break;
     case NR_statx:
+      if (fast_ok(a[0], (const char*)a[1])) {
+        i64 fd = fast_open((const char*)a[1], O_PATH | ((a[2] & AT_SYMLINK_NOFOLLOW) ? O_NOFOLLOW : 0), 0);
+        if (fd != -38) {
+          r = fd < 0 ? fd : S5(NR_statx, fd, "", (a[2] & ~AT_SYMLINK_NOFOLLOW) | AT_EMPTY_PATH, a[3], a[4]);
+          if (fd >= 0) S1(NR_close, fd);
+          break;
+        }
+      }
       if (FAILED(x = AT1(a[0], a[1], !(a[2] & AT_SYMLINK_NOFOLLOW), p1))) { r = x; break; }
       r = x == 1 ? S5(NR_statx, a[0], a[1], a[2], a[3], a[4]) : S5(NR_statx, AT_FDCWD, p1, a[2], a[3], a[4]);
       break;
@@ -547,9 +633,19 @@ static void on_sigsys(int sig, void* info, void* uc) {
         r = (i64)n;
         break;
       }
-      if (FAILED(x = AT1(a[0], a[1], 0, p1))) { r = x; break; }
       char buf[PATH_MAX];
-      i64 n = S4(NR_readlinkat, AT_FDCWD, p1, buf, PATH_MAX - 1);
+      i64 n = -38;
+      if (fast_ok(a[0], path)) {
+        i64 fd = fast_open(path, O_PATH | O_NOFOLLOW, 0);
+        if (fd != -38) {
+          n = fd < 0 ? fd : S4(NR_readlinkat, fd, "", buf, PATH_MAX - 1);
+          if (fd >= 0) S1(NR_close, fd);
+        }
+      }
+      if (n == -38) {
+        if (FAILED(x = AT1(a[0], a[1], 0, p1))) { r = x; break; }
+        n = S4(NR_readlinkat, AT_FDCWD, p1, buf, PATH_MAX - 1);
+      }
       if (n < 0) { r = n; break; }
       buf[n] = 0;
       // /proc/self/fd/N and friends point at host paths: show guest ones.
@@ -660,6 +756,25 @@ static void on_sigsys(int sig, void* info, void* uc) {
       }
       break;
     }
+    // The filter only sends these here when they'd touch ROOT_FD.
+    case NR_close_range:  // close everything asked for except our root fd
+      r = 0;
+      if ((u64)a[0] < ROOT_FD) r = S3(NR_close_range, a[0], ROOT_FD - 1, a[2]);
+      if (r == 0 && (u32)a[1] > ROOT_FD) r = S3(NR_close_range, ROOT_FD + 1, a[1], a[2]);
+      break;
+#if defined(__x86_64__)
+    case NR_dup2:
+#endif
+    case NR_dup3:
+      r = -16;  // EBUSY: fd 900 is the container's
+      break;
+#if defined(__x86_64__)
+    case 3:  // close(ROOT_FD)
+#else
+    case NR_close:
+#endif
+      r = 0;  // pretend; the number stays taken, so the guest never gets it back
+      break;
     case NR_rt_sigaction:
       // Keep our SIGSYS handler; remember the guest's wish instead.
       if (a[0] == SIGSYS) {
@@ -733,9 +848,7 @@ static void on_sigsys(int sig, void* info, void* uc) {
 // ---- seccomp ----------------------------------------------------------------------------------
 
 typedef struct { u16 code; u8 jt, jf; u32 k; } Filter;
-#define BPF_STMT(c, k) {(u16)(c), 0, 0, (u32)(k)}
-#define BPF_JUMP(c, k, t, f) {(u16)(c), (u8)(t), (u8)(f), (u32)(k)}
-enum { LD_W_ABS = 0x20, JEQ_K = 0x15, RET_K = 0x06 };
+enum { LD_W_ABS = 0x20, JEQ_K = 0x15, JGT_K = 0x25, JGE_K = 0x35, JA = 0x05, RET_K = 0x06 };
 #define RET_ALLOW 0x7fff0000u
 #define RET_TRAP 0x00030000u
 #define RET_KILL 0x80000000u
@@ -748,7 +861,7 @@ static const int kTrapped[] = {
     NR_unlinkat, NR_symlinkat, NR_linkat, NR_renameat, NR_renameat2, NR_fchmodat, NR_fchownat, NR_utimensat,
     NR_execve, NR_execveat, NR_chdir, NR_chroot, NR_mount, NR_umount2, NR_getcwd, NR_statfs, NR_truncate,
     NR_inotify_add_watch, NR_getxattr, NR_lgetxattr, NR_setxattr, NR_lsetxattr, NR_listxattr, NR_llistxattr,
-    NR_removexattr, NR_connect, NR_bind, NR_rt_sigaction, NR_rt_sigprocmask,
+    NR_removexattr, NR_connect, NR_bind, NR_rt_sigaction, NR_rt_sigprocmask, NR_openat2,
 #if defined(__x86_64__)
     NR_open, NR_stat, NR_lstat, NR_access, NR_readlink, NR_mkdir, NR_rmdir, NR_unlink, NR_chmod, NR_chown,
     NR_lchown, NR_mknod, NR_utime, NR_rename, NR_link, NR_symlink,
@@ -756,35 +869,84 @@ static const int kTrapped[] = {
 };
 #define NTRAPPED (int)(sizeof kTrapped / sizeof kTrapped[0])
 
+// A tiny BPF assembler with forward labels.
+enum { L_ALLOW, L_TRAP, L_CLOSE, L_DUP, L_CLOSE_RANGE, L_COUNT };
+typedef struct {
+  Filter insn[256];
+  int n;
+  int label[L_COUNT];
+  struct { int at, label, which; } fix[128];  // which: 0 = jt, 1 = jf, 2 = JA k
+  int nfix;
+} Asm;
+static void emit(Asm* a, u16 code, u32 k) { a->insn[a->n++] = (Filter){code, 0, 0, k}; }
+// Conditional jump: to `t` if true, else fall through (or to `f` >= 0).
+static void jcond(Asm* a, u16 code, u32 k, int t, int f) {
+  a->fix[a->nfix++] = (typeof(a->fix[0])){a->n, t, 0};
+  if (f >= 0) a->fix[a->nfix++] = (typeof(a->fix[0])){a->n, f, 1};
+  emit(a, code, k);
+}
+static void jump(Asm* a, int l) {
+  a->fix[a->nfix++] = (typeof(a->fix[0])){a->n, l, 2};
+  emit(a, JA, 0);
+}
+static void place(Asm* a, int l) { a->label[l] = a->n; }
+static void link_asm(Asm* a) {
+  for (int i = 0; i < a->nfix; ++i) {
+    const int d = a->label[a->fix[i].label] - a->fix[i].at - 1;
+    if (d < 0) die("seccomp filter: backward jump", NULL);
+    if (a->fix[i].which == 2) { a->insn[a->fix[i].at].k = (u32)d; continue; }  // JA has a 32-bit offset
+    if (d > 255) die("seccomp filter too large", NULL);
+    if (a->fix[i].which == 0) a->insn[a->fix[i].at].jt = (u8)d;
+    else a->insn[a->fix[i].at].jf = (u8)d;
+  }
+}
+
 static void install_filter(void) {
-  static Filter prog[8 + 2 * 64];
-  int n = 0;
-  prog[n++] = (Filter)BPF_STMT(LD_W_ABS, 4);                               // arch
-  prog[n++] = (Filter)BPF_JUMP(JEQ_K, AUDIT_ARCH_SELF, 1, 0);
-  prog[n++] = (Filter)BPF_STMT(RET_K, RET_KILL);
-  prog[n++] = (Filter)BPF_STMT(LD_W_ABS, ARG_LO(5));                       // our own calls pass
-  prog[n++] = (Filter)BPF_JUMP(JEQ_K, (u32)MAGIC, 0, 3);
-  prog[n++] = (Filter)BPF_STMT(LD_W_ABS, ARG_HI(5));
-  prog[n++] = (Filter)BPF_JUMP(JEQ_K, (u32)(MAGIC >> 32), 0, 1);
-  prog[n++] = (Filter)BPF_STMT(RET_K, RET_ALLOW);
-  prog[n++] = (Filter)BPF_STMT(LD_W_ABS, 0);                               // nr
-  for (int i = 0; i < NTRAPPED; ++i) {
-    // rt_sigaction is only interesting for SIGSYS; everything else in the
-    // list always traps.
-    prog[n++] = (Filter)BPF_JUMP(JEQ_K, (u32)kTrapped[i], (u8)(2 * (NTRAPPED - i) - 1), 0);
-    prog[n++] = (Filter)BPF_STMT(0x00, 0);  // placeholder (filled below)
-  }
-  prog[n++] = (Filter)BPF_STMT(RET_K, RET_ALLOW);
-  // Rewrite placeholders into "no-op" jumps: each JEQ jumps to the shared
-  // TRAP at the end; the placeholder slots become JA +0.
-  int base = 9;
-  for (int i = 0; i < NTRAPPED; ++i) {
-    prog[base + 2 * i].jt = (u8)(n - (base + 2 * i) - 1);  // to the TRAP appended below
-    prog[base + 2 * i + 1] = (Filter)BPF_STMT(0x05 /* JA */, 0);
-  }
-  prog[n++] = (Filter)BPF_STMT(RET_K, RET_TRAP);
-  // Fix the ALLOW that precedes the TRAP: unmatched syscalls fall through to it.
-  struct { u16 len; Filter* filter; } fprog = {(u16)n, prog};
+  static Asm A;
+  Asm* a = &A;
+  emit(a, LD_W_ABS, 4);  // arch
+  jcond(a, JEQ_K, AUDIT_ARCH_SELF, L_COUNT + 0, -1);
+  // (patched below: on match skip the KILL)
+  a->nfix--;
+  a->insn[a->n - 1].jt = 1;
+  emit(a, RET_K, RET_KILL);
+  emit(a, LD_W_ABS, ARG_LO(5));  // the box's own calls carry MAGIC in arg 5
+  a->insn[a->n] = (Filter){JEQ_K, 0, 3, (u32)MAGIC};
+  a->n++;
+  emit(a, LD_W_ABS, ARG_HI(5));
+  a->insn[a->n] = (Filter){JEQ_K, 0, 1, (u32)(MAGIC >> 32)};
+  a->n++;
+  emit(a, RET_K, RET_ALLOW);
+  emit(a, LD_W_ABS, 0);  // nr
+#if defined(__x86_64__)
+  jcond(a, JEQ_K, 3 /* close */, L_CLOSE, -1);
+  jcond(a, JEQ_K, NR_dup2, L_DUP, -1);
+#else
+  jcond(a, JEQ_K, NR_close, L_CLOSE, -1);
+#endif
+  jcond(a, JEQ_K, NR_dup3, L_DUP, -1);
+  jcond(a, JEQ_K, NR_close_range, L_CLOSE_RANGE, -1);
+  for (int i = 0; i < NTRAPPED; ++i) jcond(a, JEQ_K, (u32)kTrapped[i], L_TRAP, -1);
+  jump(a, L_ALLOW);  // everything else runs untouched
+  place(a, L_CLOSE);  // close(ROOT_FD) only
+  emit(a, LD_W_ABS, ARG_LO(0));
+  jcond(a, JEQ_K, ROOT_FD, L_TRAP, L_ALLOW);
+  place(a, L_DUP);  // dup2/dup3 onto ROOT_FD only
+  emit(a, LD_W_ABS, ARG_LO(1));
+  jcond(a, JEQ_K, ROOT_FD, L_TRAP, L_ALLOW);
+  place(a, L_CLOSE_RANGE);  // first <= ROOT_FD <= last
+  emit(a, LD_W_ABS, ARG_LO(0));
+  jcond(a, JGT_K, ROOT_FD, L_ALLOW, -1);
+  emit(a, LD_W_ABS, ARG_LO(1));
+  jcond(a, JGE_K, ROOT_FD, L_TRAP, L_ALLOW);
+  // BPF only jumps forward, so the two exits come last.
+  place(a, L_ALLOW);
+  emit(a, RET_K, RET_ALLOW);
+  place(a, L_TRAP);
+  emit(a, RET_K, RET_TRAP);
+  link_asm(a);
+
+  struct { u16 len; Filter* filter; } fprog = {(u16)a->n, a->insn};
   if (S5(NR_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) die("prctl(NO_NEW_PRIVS) failed", NULL);
   if (S3(NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &fprog) != 0) die("seccomp failed", NULL);
 }
@@ -838,6 +1000,7 @@ __attribute__((used, noreturn)) void box_main(u64* sp) {
   g_self[n] = 0;
 
   install_handler();
+  rootfd();
   if (!in_box) {
     install_filter();
     // A fresh guest starts in its root directory.

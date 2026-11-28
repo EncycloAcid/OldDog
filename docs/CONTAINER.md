@@ -36,33 +36,11 @@ system images built to run on any hardware.
 * Custom ROMs (LineageOS and others) often release GSI builds too; users can
   add any by link. ROMs built for one specific phone won't run.
 
-## What we learned from Twoyi
+## Prior art
 
-Twoyi (github.com/twoyi/twoyi, MPL-2.0, discontinued) runs Android 8.1–12
-without root. Its app is open source and its ROM is prebuilt. From the source
-and its prebuilt libraries:
-
-* **Booting is a plain process launch.** The app runs the ROM's own `./init`
-  as a child process, with its working directory set to the extracted rootfs
-  in the app's data directory and `TYLOADER` set to `libloader.so`. It also
-  makes a symlink `/data/data/io.twoyi/loader64 → libloader.so`.
-* **`libloader.so` is a user-space ELF loader.** It's a 51 KB arm64 executable
-  run by the host's own linker, with obfuscated strings. It imports only file
-  I/O, `mmap`/`mprotect` and `dlopen`/`dlsym`: no `ptrace`, no `seccomp`, no
-  `fork`/`exec`. So it maps and starts the ROM's binaries itself and does
-  **not** intercept system calls. Path redirection and binder handling must
-  therefore live inside Twoyi's modified ROM, which is the next thing to study.
-* **Graphics reuse the Android Emulator's renderer.** `libOpenglRender.so` is
-  the emulator's "emugl" host renderer (`renderControl` / GLES1/2/3
-  decoders) talking over Unix sockets. The ROM side uses the emulator's
-  matching guest GLES libraries. Both halves are open-source AOSP code
-  (Apache 2.0), so OldDog can use them directly.
-* **Input travels as evdev events over Unix sockets.** Touch and key events
-  from the app go to sockets in the ROM's `/dev/input/`.
-* `libadb.so` is a statically linked adb, for debugging the guest.
-
-We only read Twoyi's code and binaries to learn how it works. OldDog's
-implementation is our own; no Twoyi code is copied.
+Closed and discontinued projects (VMOS, Twoyi) show that rootless Android
+containers are possible. OldDog's container is its own design, built from
+public kernel and AOSP interfaces.
 
 ## olddog-box: the first piece, working
 
@@ -84,17 +62,23 @@ directory, unprivileged:
   unblockable.
 
 Tested on the development machine with Google's **x86_64** Android 10 GSI
-(`container/tests/smoke.sh`: 11/11). The same source builds for aarch64.
+(`container/tests/smoke.sh`: 13/13). The same source builds for aarch64.
 
 | Same static binary | host | container |
 |---|---|---|
 | 400 M iterations of pure computation | 0.51 s | 0.50 s (native) |
-| 200,000 `stat()` calls (trapped) | 0.31 µs each | 2.40 µs each |
+| 200,000 `stat()` calls (trapped) | 0.31 µs each | 1.80 µs each |
 | process start (guest `exec`) | ~1.1 ms | ~4 ms |
 
-Computation runs at native speed; only path syscalls pay the trap. On kernels
-5.6 and later (most current phones), `openat2(RESOLVE_IN_ROOT)` can do the
-in-root resolution in the kernel, which should remove most of that cost.
+Computation runs at native speed; only path syscalls pay the trap. On Linux
+5.6 and later, path resolution inside the root is done by the kernel itself
+(`openat2` with `RESOLVE_IN_ROOT`): one call, no races, with the box's own
+resolver as the fallback on older kernels. Most of the remaining cost is
+delivering the `SIGSYS` itself.
+
+Reliability: the container keeps its root directory open at fd 900, and the
+filter traps `close`/`dup2`/`dup3`/`close_range` only when they target that fd,
+so a guest that closes all its descriptors can't break path resolution.
 
 ## Plan
 
@@ -107,7 +91,8 @@ in-root resolution in the kernel, which should remove most of that cost.
    views, and running Android's `init`.
 4. **Binder in user space:** the hardest part, and next to research in
    Twoyi's ROM.
-5. **Graphics:** emugl renderer in the app, goldfish guest GLES and gralloc in
-   the ROM.
+5. **Graphics:** a renderer in the app fed by guest GLES/gralloc HALs over
+   shared memory and sockets (AOSP's emulator graphics stack is one
+   open-source option to build on).
 6. **Input, audio, sensors:** socket-backed HALs.
 7. **32-bit apps:** the translator as the guest's native bridge.
