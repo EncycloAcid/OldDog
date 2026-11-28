@@ -25,9 +25,11 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "elf_loader.h"
+#include "interpreter.h"
 
 namespace olddog {
 namespace {
@@ -232,11 +234,82 @@ int32_t do_mmap2(Process& p, uint32_t addr, uint32_t len, uint32_t prot, uint32_
   return int32_t(a);
 }
 
+constexpr uint32_t kCloneVm = 0x100, kCloneVfork = 0x4000, kCloneSettls = 0x80000,
+                   kCloneParentSettid = 0x100000, kCloneChildCleartid = 0x200000,
+                   kCloneChildSettid = 0x1000000;
+
+int32_t host_tid() { return int32_t(syscall(SYS_gettid)); }
+
+// Ends a guest thread: CLONE_CHILD_CLEARTID wakes pthread_join, and the last
+// thread out ends the process.
+void finish_thread(Process& t) {
+  if (t.clear_child_tid) {
+    t.mem.write<int32_t>(t.clear_child_tid, 0);
+    syscall(SYS_futex, t.mem.host(t.clear_child_tid), 1 /* FUTEX_WAKE */, 0x7fffffff, nullptr, nullptr, 0);
+  }
+  SharedState& sh = *t.shared;
+  std::lock_guard<std::mutex> g(sh.threads_lock);
+  sh.last_exit_code = t.exit_code;
+  if (--sh.live_threads == 0) sh.threads_done.notify_all();
+}
+
+// clone(CLONE_VM | CLONE_THREAD | ...): a new guest thread on a new host thread.
+int32_t spawn_thread(Process& parent, uint32_t flags, uint32_t stack, uint32_t ptid, uint32_t tls, uint32_t ctid) {
+  auto* t = new Process(parent.shared);
+  t->cpu = parent.cpu;   // r15 already points past the svc
+  t->cpu.r[0] = 0;       // clone returns 0 in the child
+  if (stack) t->cpu.r[13] = stack;
+  if (flags & kCloneSettls) t->cpu.tpidruro = tls;
+  t->cpu.excl_valid = false;
+  t->signals.blocked = parent.signals.blocked;
+  if (flags & kCloneChildCleartid) t->clear_child_tid = ctid;
+  {
+    std::lock_guard<std::mutex> g(parent.shared->threads_lock);
+    ++parent.shared->live_threads;
+  }
+  std::mutex m;
+  std::condition_variable cv;
+  int32_t tid = 0;
+  std::thread([t, flags, ptid, ctid, &m, &cv, &tid] {
+    t->tid = host_tid();
+    // Linux sets both before either side runs on.
+    if (flags & kCloneParentSettid) t->mem.write<int32_t>(ptid, t->tid);
+    if (flags & kCloneChildSettid) t->mem.write<int32_t>(ctid, t->tid);
+    {
+      std::lock_guard<std::mutex> g(m);
+      tid = t->tid;
+    }
+    cv.notify_one();
+    run(*t);
+    if (t->stop != StopReason::kExited) {  // crashed on something we can't run
+      std::fprintf(stderr, "oldrun: thread %d: %s\n", t->tid, t->stop_message.c_str());
+      std::fflush(nullptr);
+      _exit(t->stop == StopReason::kUndefined ? 132 : 134);
+    }
+    finish_thread(*t);
+    // The Process object is intentionally leaked: another thread may still
+    // hold pointers into it (signal delivery), and threads are few.
+  }).detach();
+  std::unique_lock<std::mutex> lk(m);
+  cv.wait(lk, [&] { return tid != 0; });
+  return tid;
+}
+
 int32_t dispatch(Process& p, uint32_t nr, const uint32_t* a) {
   GuestMemory& m = p.mem;
   switch (nr) {
-    case NR_exit:
-    case NR_exit_group:
+    case NR_exit_group: {
+      bool alone;
+      {
+        std::lock_guard<std::mutex> g(p.shared->threads_lock);
+        alone = p.shared->live_threads <= 1;
+      }
+      if (!alone) _exit(int(a[0] & 0xff));  // takes every guest thread with it
+      p.exit_code = int(a[0] & 0xff);
+      p.halt(StopReason::kExited, "");
+      return 0;
+    }
+    case NR_exit:  // this thread only
       p.exit_code = int(a[0] & 0xff);
       p.halt(StopReason::kExited, "");
       return 0;
@@ -300,6 +373,7 @@ int32_t dispatch(Process& p, uint32_t nr, const uint32_t* a) {
     }
 
     case NR_brk: {
+      std::lock_guard<std::mutex> g(p.shared->mm_lock);
       uint32_t want = a[0];
       if (want <= p.brk_start) return int32_t(p.brk_cur);
       uint32_t old_top = uint32_t(GuestMemory::page_up(p.brk_cur));
@@ -310,9 +384,18 @@ int32_t dispatch(Process& p, uint32_t nr, const uint32_t* a) {
       p.brk_cur = want;
       return int32_t(want);
     }
-    case NR_mmap2: return do_mmap2(p, a[0], a[1], a[2], a[3], int32_t(a[4]), a[5]);
-    case NR_munmap: return m.unmap(a[0], a[1]) ? 0 : -EINVAL;
-    case NR_mprotect: return m.protect(a[0], a[1], int(a[2])) ? 0 : -ENOMEM;
+    case NR_mmap2: {
+      std::lock_guard<std::mutex> g(p.shared->mm_lock);
+      return do_mmap2(p, a[0], a[1], a[2], a[3], int32_t(a[4]), a[5]);
+    }
+    case NR_munmap: {
+      std::lock_guard<std::mutex> g(p.shared->mm_lock);
+      return m.unmap(a[0], a[1]) ? 0 : -EINVAL;
+    }
+    case NR_mprotect: {
+      std::lock_guard<std::mutex> g(p.shared->mm_lock);
+      return m.protect(a[0], a[1], int(a[2])) ? 0 : -ENOMEM;
+    }
     case NR_madvise: return 0;
 
     case NR_uname: {
@@ -387,7 +470,7 @@ int32_t dispatch(Process& p, uint32_t nr, const uint32_t* a) {
     }
 
     case NR_getpid: return int32_t(getpid());
-    case NR_gettid: return int32_t(getpid());  // single guest thread for now
+    case NR_gettid: return p.tid ? p.tid : int32_t(getpid());
     case NR_getuid32:
     case NR_geteuid32:
     case NR_getgid32:
@@ -403,13 +486,39 @@ int32_t dispatch(Process& p, uint32_t nr, const uint32_t* a) {
     case NR_pause: return sys_pause(p);
     case NR_set_robust_list:
     case NR_prlimit64: return 0;
-    case NR_set_tid_address: return int32_t(getpid());
+    case NR_set_tid_address:
+      p.clear_child_tid = a[0];
+      return p.tid ? p.tid : int32_t(getpid());
     case NR_futex: {
-      uint32_t op = a[1] & 0x7f;
-      if (op == 1 /* WAKE */) return 0;
-      return -EAGAIN;  // nobody else can change the futex word
+      // Guest memory is host memory, so the host kernel can wait on it
+      // directly. Only the timeout's struct needs converting.
+      const int op = int(a[1]), cmd = op & 0x7f;
+      timespec ts, *tsp = nullptr;
+      const void* arg4;
+      if (cmd == 0 /* WAIT */ || cmd == 9 /* WAIT_BITSET */ || cmd == 6 /* LOCK_PI */ || cmd == 11) {
+        if (a[3]) {
+          ts = {m.read<int32_t>(a[3]), m.read<int32_t>(a[3] + 4)};
+          tsp = &ts;
+        }
+        arg4 = tsp;
+      } else {
+        arg4 = reinterpret_cast<const void*>(uintptr_t(a[3]));  // val2 for REQUEUE / WAKE_OP
+      }
+      long r = syscall(SYS_futex, m.host(a[0]), op, a[2], arg4, m.host(a[4]), a[5]);
+      return r < 0 ? -errno : int32_t(r);
     }
-    case NR_tgkill: return int32_t(a[1]) == getpid() ? (raise_guest_signal(p, int(a[2])), 0) : -ESRCH;
+    case NR_tgkill:
+    case NR_tkill: {
+      const int32_t tid = int32_t(nr == NR_tgkill ? a[1] : a[0]);
+      const uint32_t sig = nr == NR_tgkill ? a[2] : a[1];
+      const int32_t self = p.tid ? p.tid : int32_t(getpid());
+      if (tid == self) {
+        raise_guest_signal(p, int(sig), true);
+        return 0;
+      }
+      // Another guest thread: the host delivers it to that thread's host thread.
+      return syscall(SYS_tgkill, getpid(), tid, int(sig)) < 0 ? -errno : 0;
+    }
 
     // ---- files and directories ----
     case NR_pread64: {  // EABI: 64-bit offset in an aligned register pair (r4:r5)
@@ -483,14 +592,18 @@ int32_t dispatch(Process& p, uint32_t nr, const uint32_t* a) {
     }
     case NR_sched_yield: return 0;
     case NR_sched_getscheduler: return 0;  // SCHED_OTHER
-    case NR_sched_getaffinity: {           // one CPU until threads exist
+    case NR_sched_getaffinity: {  // cpu_set_t bits have the same layout everywhere
       if (a[1] < 4) return -EINVAL;
+      cpu_set_t set;
+      CPU_ZERO(&set);
+      if (sched_getaffinity(0, sizeof set, &set) < 0) return -errno;
+      const uint32_t n = a[1] < sizeof set ? a[1] : uint32_t(sizeof set);
       std::memset(m.host(a[2]), 0, a[1]);
-      m.write<uint32_t>(a[2], 1);
-      return int32_t(a[1] < 128 ? a[1] : 128);
+      std::memcpy(m.host(a[2]), &set, n);
+      return int32_t(n);
     }
     case NR_kill: return signal_process(p, int32_t(a[0]), a[1]);
-    case NR_tkill: return int32_t(a[0]) == getpid() ? (raise_guest_signal(p, int(a[1])), 0) : -ESRCH;
+
     case NR_sigaction: return sys_sigaction(p, a[0], a[1], a[2]);
     case NR_sigprocmask: return sys_sigprocmask(p, a[0], a[1], a[2]);
     // fork-style clone: a host fork duplicates the whole emulator, including
@@ -498,10 +611,8 @@ int32_t dispatch(Process& p, uint32_t nr, const uint32_t* a) {
     case NR_fork:
     case NR_vfork:
     case NR_clone: {
-      constexpr uint32_t kCloneVm = 0x100, kCloneVfork = 0x4000, kCloneSettls = 0x80000,
-                         kCloneParentSettid = 0x100000, kCloneChildSettid = 0x1000000;
       uint32_t flags = nr == NR_clone ? a[0] : 0x11 /* SIGCHLD */;
-      if ((flags & kCloneVm) && !(flags & kCloneVfork)) return -ENOSYS;  // threads
+      if ((flags & kCloneVm) && !(flags & kCloneVfork)) return spawn_thread(p, flags, a[1], a[2], a[3], a[4]);
       std::fflush(nullptr);
       pid_t pid = fork();
       if (pid < 0) return -errno;

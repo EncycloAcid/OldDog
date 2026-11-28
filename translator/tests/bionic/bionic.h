@@ -40,3 +40,30 @@ void* dlopen(const char*, int);
 void* dlsym(void*, const char*);
 int dlclose(void*);
 char* dlerror(void);
+
+// pthreads (32-bit bionic layouts)
+typedef long pthread_t;
+typedef struct { int __private[1]; } pthread_mutex_t;
+typedef struct { int __private[1]; } pthread_cond_t;
+typedef int pthread_key_t;
+#define PTHREAD_MUTEX_INITIALIZER {{0}}
+#define PTHREAD_COND_INITIALIZER {{0}}
+int pthread_create(pthread_t*, const void* attr, void* (*)(void*), void*);
+int pthread_join(pthread_t, void**);
+int pthread_detach(pthread_t);
+pthread_t pthread_self(void);
+int pthread_mutex_lock(pthread_mutex_t*);
+int pthread_mutex_unlock(pthread_mutex_t*);
+int pthread_cond_wait(pthread_cond_t*, pthread_mutex_t*);
+int pthread_cond_signal(pthread_cond_t*);
+int pthread_cond_broadcast(pthread_cond_t*);
+int pthread_key_create(pthread_key_t*, void (*)(void*));
+int pthread_setspecific(pthread_key_t, const void*);
+void* pthread_getspecific(pthread_key_t);
+int pthread_kill(pthread_t, int);
+int gettid(void);
+int usleep(unsigned);
+int sched_yield(void);
+typedef void (*sighandler_t)(int);
+sighandler_t signal(int, sighandler_t);
+#define SIGUSR1 10

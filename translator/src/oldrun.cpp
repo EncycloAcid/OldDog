@@ -22,17 +22,17 @@ extern char** environ;
 
 namespace {
 
-olddog::Process* g_process = nullptr;
-
-// Turns host segfaults inside the guest address space into a readable report.
+// Turns host segfaults inside the guest address space into a guest signal
+// (if the guest handles it) or a readable report.
 void on_fault(int sig, siginfo_t* info, void*) {
-  if (g_process && g_process->mem.contains_host(info->si_addr)) {
-    auto guest_addr = uint32_t(static_cast<uint8_t*>(info->si_addr) - g_process->mem.base());
-    if (olddog::queue_guest_fault(*g_process, sig, guest_addr)) siglongjmp(g_process->signals.fault_jmp, 1);
+  olddog::Process* t = olddog::current_thread();
+  if (t && t->mem.contains_host(info->si_addr)) {
+    auto guest_addr = uint32_t(static_cast<uint8_t*>(info->si_addr) - t->mem.base());
+    if (olddog::queue_guest_fault(*t, sig, guest_addr)) siglongjmp(t->signals.fault_jmp, 1);
     char buf[160];
     int n = std::snprintf(buf, sizeof buf,
                           "oldrun: guest memory fault: address 0x%08" PRIx32 " at pc=0x%08" PRIx32 "\n",
-                          guest_addr, g_process->cpu.r[15]);
+                          guest_addr, t->cpu.r[15]);
     (void)!write(2, buf, size_t(n));
     _exit(128 + sig);
   }
@@ -64,6 +64,7 @@ int main(int argc, char** argv) {
 
   auto* p = new olddog::Process();
   p->strace = strace;
+  p->tid = getpid();
   // Absolute paths keep working after we chdir into the root below.
   auto absolute = [](const std::string& path) {
     char buf[4096];
@@ -72,7 +73,6 @@ int main(int argc, char** argv) {
   if (!root.empty()) root = absolute(root);
   p->root = root;
   p->runner = absolute("/proc/self/exe");
-  g_process = p;
 
   struct sigaction sa {};
   sa.sa_sigaction = on_fault;
@@ -114,6 +114,17 @@ int main(int argc, char** argv) {
 
   auto t0 = std::chrono::steady_clock::now();
   olddog::run(*p);
+  // If the main thread left with exit() while others still run, the process
+  // lives on until the last thread exits (as on Linux).
+  if (p->stop == olddog::StopReason::kExited) {
+    auto& sh = *p->shared;
+    std::unique_lock<std::mutex> lk(sh.threads_lock);
+    sh.last_exit_code = p->exit_code;
+    if (--sh.live_threads > 0) {
+      sh.threads_done.wait(lk, [&] { return sh.live_threads == 0; });
+      p->exit_code = sh.last_exit_code;
+    }
+  }
   double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
   if (stats) {

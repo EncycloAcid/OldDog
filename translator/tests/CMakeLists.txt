@@ -51,7 +51,14 @@ if(EXISTS "${OLDDOG_SYSROOT}/system/bin/linker")
     add_custom_command(OUTPUT ${OUT}/dl
       COMMAND ${OLDDOG_ANDROID_CLANG} ${ACF} -fPIE -pie -o ${OUT}/dl ${B}/crt.c ${B}/dl.c -lc -ldl
       DEPENDS ${B}/crt.c ${B}/dl.c ${B}/bionic.h ${OUT}/libplugin.so)
-    add_custom_target(bionic_programs ALL DEPENDS ${OUT}/hello ${OUT}/dl ${OUT}/libplugin.so)
+    add_custom_command(OUTPUT ${OUT}/threads
+      COMMAND ${OLDDOG_ANDROID_CLANG} ${ACF} -fPIE -pie -o ${OUT}/threads ${B}/crt.c ${B}/threads.c -lc
+      DEPENDS ${B}/crt.c ${B}/threads.c ${B}/bionic.h)
+    add_custom_target(bionic_programs ALL DEPENDS ${OUT}/hello ${OUT}/dl ${OUT}/libplugin.so ${OUT}/threads)
+    add_test(NAME android_bionic_threads
+      COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:oldrun> -DROOT=${OLDDOG_SYSROOT}
+        -DPROGRAM=/data/local/tmp/olddog/threads -DEXPECT_FILE=${B}/threads.expected
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/run_android.cmake)
     add_test(NAME android_bionic_hello_output
       COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:oldrun> -DROOT=${OLDDOG_SYSROOT}
         -DPROGRAM=/data/local/tmp/olddog/hello -DARGS=world -DEXPECT_FILE=${B}/hello.expected -DEXPECT_RC=3

@@ -56,9 +56,9 @@ library boundaries, where 32-bit structures are converted to 64-bit ones.
 | 3 | VFPv4 + NEON: scalar float/double, fused multiply-add, conversions, all integer/float/permute/shift NEON groups, structure loads/stores | **done** |
 | 4a | Real Android userspace as guest code: Android 7.0's own `linker`, `libc.so`, `toybox` and `mksh` running under `oldrun` (PT_INTERP loading, guest root, ~80 syscalls, fork/exec/wait, pipes, Linux-compatible signal frames, kuser helpers) | **done** |
 | 4b | Our own guest programs linked against the real bionic (softfp `armeabi-v7a` ABI, no NDK needed), and `dlopen`/`dlsym` of a JNI-style shared library | **done** |
-| 5 | JNI bridge: host ART calls `JNI_OnLoad` and native methods in guest code; guest calls `JNIEnv` functions on the host | |
+| 5 | JNI bridge: host ART calls `JNI_OnLoad` and native methods in guest code; guest calls `JNIEnv` functions on the host | next |
 | 6 | Graphics/audio/input thunks: EGL, GLES 1/2/3, `ANativeActivity`, OpenSL ES | |
-| 7 | Threads (`clone` with `CLONE_VM`), real futexes, per-thread signals. Every engine starts threads at boot, so this comes before 5 and 6 | next |
+| 7 | Threads: each guest thread is a host thread over shared guest memory; host futexes on guest memory; `LDREX`/`STREX` as host compare-and-swap; per-thread signals (`tgkill`), `CLONE_CHILD_CLEARTID`, `exit` vs `exit_group` | **done** |
 | 8 | ARM64 code generation: ahead-of-time recompilation at install time and/or a JIT, with the interpreter as fallback; block chaining, code-cache invalidation | |
 | 9 | Hook into the app: OldDog hosts the game's dex and routes its 32-bit libraries through the translator | |
 
@@ -131,9 +131,10 @@ build can target ARM.
   default-NaN all work.
 - **VFP short-vector mode** (FPSCR.LEN/STRIDE, deprecated) is refused. Linux never enables it.
 - **Half-precision conversions** always round to nearest.
-- **Single-threaded only.** `clone` with `CLONE_VM` (threads) returns `ENOSYS`, and
-  `futex` waits return `EAGAIN`. Signals work for one thread: handlers, masks,
-  `sigsuspend`, alternate stacks, and guest `SIGSEGV`/`SIGILL` handlers.
+- **Threads run truly in parallel**, so guest data races are real races, as
+  on hardware. Process-directed signals go to whichever thread notices first,
+  and a thread blocked in a host syscall may not be woken by one. Thread-directed
+  signals (`pthread_kill`) are exact.
 - **No networking.** Sockets return `EACCES`, so `liblog` falls back to stderr.
 - **Parallel add/subtract** (`UADD8`, `QADD16`, …) and `SMLALD`/`SMLSLD` are not
   implemented yet. These show up in hand-written pixel and audio code.

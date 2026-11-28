@@ -1,0 +1,6 @@
+atomic counter: 160000 (expect 160000)
+mutex counter: 40000 (expect 40000)
+queue total: 4950 (expect 4950)
+join results: 0 2 4 6
+signal ran on the target thread: yes; main tid differs: yes
+returning with a detached thread still running

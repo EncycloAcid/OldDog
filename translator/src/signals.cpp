@@ -24,19 +24,24 @@ constexpr uint32_t kSaSiginfo = 0x4, kSaOnstack = 0x08000000, kSaRestart = 0x100
 constexpr uint32_t kVectors = 0xffff0000;
 constexpr uint32_t kSigreturnCode = kVectors + 0x500, kRtSigreturnCode = kVectors + 0x508;
 
-Process* g_signal_process = nullptr;
+SharedState* g_shared = nullptr;  // the process whose host signals we forward
+thread_local Process* t_thread = nullptr;
 
 uint64_t bit_of(int sig) { return 1ull << (sig - 1); }
 
 void host_handler(int sig, siginfo_t* si, void*) {
-  Process* p = g_signal_process;
-  if (!p || sig < 1 || sig > 64) return;
-  auto& inf = p->signals.info[sig];
+  SharedState* sh = g_shared;
+  if (!sh || sig < 1 || sig > 64) return;
+  auto& inf = sh->info[sig];
   inf.code = si->si_code;
   inf.pid = uint32_t(si->si_pid);
   inf.uid = uint32_t(si->si_uid);
   inf.status = si->si_status;
-  __atomic_or_fetch(&p->signals.pending, bit_of(sig), __ATOMIC_SEQ_CST);
+  // tgkill/tkill target one thread: the host delivered it to that thread.
+  if (si->si_code == SI_TKILL && t_thread)
+    __atomic_or_fetch(&t_thread->signals.pending, bit_of(sig), __ATOMIC_SEQ_CST);
+  else
+    __atomic_or_fetch(&sh->pending, bit_of(sig), __ATOMIC_SEQ_CST);
 }
 
 // Host-side disposition mirrors the guest's, so the host kernel applies the
@@ -193,8 +198,10 @@ void setup_frame(Process& p, int sig) {
 
 }  // namespace
 
+void set_signal_thread(Process* p) { t_thread = p; }
+
 void map_vectors_page(Process& p) {
-  g_signal_process = &p;
+  g_shared = p.shared.get();
   GuestMemory& m = p.mem;
   m.map_fixed(kVectors, GuestMemory::kPageSize, kProtRead | kProtWrite);
   auto put = [&](uint32_t addr, std::initializer_list<uint32_t> code) {
@@ -212,27 +219,33 @@ void map_vectors_page(Process& p) {
 
 void deliver_pending_signal(Process& p) {
   GuestSignals& s = p.signals;
-  const uint64_t ready = s.pending & ~s.blocked;
+  const uint64_t ready = (s.pending | *s.shared_pending) & ~s.blocked;
   if (!ready) return;
   // Lowest-numbered first, like Linux (synchronous faults are queued alone).
   const int sig = __builtin_ctzll(ready) + 1;
-  __atomic_and_fetch(&s.pending, ~bit_of(sig), __ATOMIC_SEQ_CST);
+  if (s.pending & bit_of(sig)) {
+    __atomic_and_fetch(&s.pending, ~bit_of(sig), __ATOMIC_SEQ_CST);
+  } else {
+    // Process-directed: claim it, or let the thread that got there first have it.
+    uint64_t before = __atomic_fetch_and(s.shared_pending, ~bit_of(sig), __ATOMIC_SEQ_CST);
+    if (!(before & bit_of(sig))) return;
+  }
   const auto& a = s.actions[sig];
   if (a.handler == 1) return;  // ignored
   if (a.handler == 0) return default_action(p, sig);
   setup_frame(p, sig);
 }
 
-void raise_guest_signal(Process& p, int sig, int32_t code) {
+void raise_guest_signal(Process& p, int sig, bool thread_directed) {
   if (sig <= 0 || sig > 64) return;
   const auto& a = p.signals.actions[sig];
   if (a.handler == 1 && sig != SIGKILL) return;
   if ((a.handler == 0 || sig == SIGKILL) && !(p.signals.blocked & bit_of(sig))) return default_action(p, sig);
   auto& inf = p.signals.info[sig];
-  inf.code = code;
+  inf.code = thread_directed ? SI_TKILL : SI_USER;
   inf.pid = uint32_t(getpid());
   inf.uid = 10000;
-  __atomic_or_fetch(&p.signals.pending, bit_of(sig), __ATOMIC_SEQ_CST);
+  __atomic_or_fetch(thread_directed ? &p.signals.pending : p.signals.shared_pending, bit_of(sig), __ATOMIC_SEQ_CST);
 }
 
 bool queue_guest_fault(Process& p, int sig, uint32_t fault_addr) {
@@ -278,7 +291,10 @@ int32_t sys_rt_sigaction(Process& p, uint32_t sig, uint32_t act, uint32_t oldact
     a.restorer = m.read<uint32_t>(act + 8);
     a.mask = m.read<uint64_t>(act + 12);
     update_host_disposition(p, int(sig));
-    if (a.handler == 1) __atomic_and_fetch(&p.signals.pending, ~bit_of(int(sig)), __ATOMIC_SEQ_CST);
+    if (a.handler == 1) {
+      __atomic_and_fetch(&p.signals.pending, ~bit_of(int(sig)), __ATOMIC_SEQ_CST);
+      __atomic_and_fetch(p.signals.shared_pending, ~bit_of(int(sig)), __ATOMIC_SEQ_CST);
+    }
   }
   return 0;
 }
@@ -301,7 +317,10 @@ int32_t sys_sigaction(Process& p, uint32_t sig, uint32_t act, uint32_t oldact) {
     a.flags = m.read<uint32_t>(act + 8);
     a.restorer = m.read<uint32_t>(act + 12);
     update_host_disposition(p, int(sig));
-    if (a.handler == 1) __atomic_and_fetch(&p.signals.pending, ~bit_of(int(sig)), __ATOMIC_SEQ_CST);
+    if (a.handler == 1) {
+      __atomic_and_fetch(&p.signals.pending, ~bit_of(int(sig)), __ATOMIC_SEQ_CST);
+      __atomic_and_fetch(p.signals.shared_pending, ~bit_of(int(sig)), __ATOMIC_SEQ_CST);
+    }
   }
   return 0;
 }
@@ -373,7 +392,7 @@ int32_t sys_pause(Process& p) {
 
 int32_t sys_rt_sigpending(Process& p, uint32_t set, uint32_t size) {
   if (size != 8) return -EINVAL;
-  p.mem.write<uint64_t>(set, p.signals.pending & p.signals.blocked);
+  p.mem.write<uint64_t>(set, (p.signals.pending | *p.signals.shared_pending) & p.signals.blocked);
   return 0;
 }
 

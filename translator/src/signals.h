@@ -8,7 +8,8 @@ namespace olddog {
 
 struct Process;
 
-// Guest signal state for one (single-threaded) guest process.
+// Guest signal state of one thread. Dispositions (actions, info) and
+// process-directed pending signals live in the process's SharedState.
 struct GuestSignals {
   struct Action {
     uint32_t handler = 0;  // 0 = SIG_DFL, 1 = SIG_IGN, else a guest function
@@ -16,15 +17,17 @@ struct GuestSignals {
     uint32_t restorer = 0;
     uint64_t mask = 0;
   };
-  Action actions[65];
-  uint64_t blocked = 0;
-  volatile uint64_t pending = 0;  // set from host signal handlers
   struct Info {
     int32_t code = 0;
     uint32_t pid = 0, uid = 0;
     int32_t status = 0;
     uint32_t addr = 0;
-  } info[65];
+  };
+  Action* actions = nullptr;             // -> SharedState::actions
+  Info* info = nullptr;                  // -> SharedState::info
+  volatile uint64_t* shared_pending = nullptr;  // -> SharedState::pending
+  uint64_t blocked = 0;
+  volatile uint64_t pending = 0;  // thread-directed (tgkill, faults)
 
   uint32_t altstack_sp = 0, altstack_size = 0, altstack_flags = 2 /* SS_DISABLE */;
 
@@ -43,16 +46,19 @@ struct GuestSignals {
 // the sigreturn trampolines used when a handler has no SA_RESTORER.
 void map_vectors_page(Process& p);
 
+// Tells the signal layer which guest thread runs on the calling host thread.
+void set_signal_thread(Process* p);
+
 // True if any unblocked signal is pending (cheap; checked every instruction).
-inline bool signal_deliverable(const GuestSignals& s) { return (s.pending & ~s.blocked) != 0; }
+inline bool signal_deliverable(const GuestSignals& s) { return ((s.pending | *s.shared_pending) & ~s.blocked) != 0; }
 
 // Delivers one pending, unblocked signal: runs its default action or builds a
 // Linux-compatible signal frame and redirects the guest to its handler.
 void deliver_pending_signal(Process& p);
 
-// Queues a signal the guest sent itself (kill/tgkill/raise). Applies default
-// actions for SIG_DFL signals immediately.
-void raise_guest_signal(Process& p, int sig, int32_t code = 0 /* SI_USER */);
+// Queues a signal the guest sent itself: to the process (kill) or to this
+// thread (tgkill/raise). Applies default actions for SIG_DFL signals.
+void raise_guest_signal(Process& p, int sig, bool thread_directed = false);
 
 // Called from the host SIGSEGV/SIGBUS handler for a fault inside guest memory.
 // Returns true if the guest has a handler, in which case the fault is queued

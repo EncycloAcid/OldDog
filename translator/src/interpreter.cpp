@@ -340,17 +340,27 @@ class Exec {
     }
   }
 
-  // Exclusive monitor. One guest thread for now, so a local monitor is exact;
-  // multi-threaded guests will map these onto host LDXR/STXR or CAS.
+  // Exclusive monitor. STREX is a host compare-and-swap against the value
+  // LDREX observed, so it stays atomic when guest threads run in parallel
+  // (the usual emulator approach; the ABA case is harmless for lock code).
   void load_exclusive(uint32_t addr, int size, uint32_t rt, uint32_t rt2) {
+    uint8_t* h = mem_.host(addr);
+    uint64_t v;
+    switch (size) {
+      case 1: v = __atomic_load_n(h, __ATOMIC_SEQ_CST); break;
+      case 2: v = __atomic_load_n(reinterpret_cast<uint16_t*>(h), __ATOMIC_SEQ_CST); break;
+      case 4: v = __atomic_load_n(reinterpret_cast<uint32_t*>(h), __ATOMIC_SEQ_CST); break;
+      default: v = __atomic_load_n(reinterpret_cast<uint64_t*>(h), __ATOMIC_SEQ_CST); break;
+    }
     if (size == 8) {
-      cpu_.r[rt] = mem_.read<uint32_t>(addr);
-      cpu_.r[rt2] = mem_.read<uint32_t>(addr + 4);
+      cpu_.r[rt] = uint32_t(v);
+      cpu_.r[rt2] = uint32_t(v >> 32);
     } else {
-      cpu_.r[rt] = load(addr, size, false);
+      cpu_.r[rt] = uint32_t(v);
     }
     cpu_.excl_valid = true;
     cpu_.excl_addr = addr;
+    cpu_.excl_value = v;
   }
   void store_exclusive(uint32_t addr, int size, uint32_t rd, uint32_t v0, uint32_t v1) {
     if (!cpu_.excl_valid || cpu_.excl_addr != addr) {
@@ -358,14 +368,35 @@ class Exec {
       cpu_.r[rd] = 1;
       return;
     }
-    if (size == 8) {
-      mem_.write<uint32_t>(addr, v0);
-      mem_.write<uint32_t>(addr + 4, v1);
-    } else {
-      store(addr, size, v0);
+    uint8_t* h = mem_.host(addr);
+    bool ok;
+    switch (size) {
+      case 1: {
+        uint8_t e = uint8_t(cpu_.excl_value);
+        ok = __atomic_compare_exchange_n(h, &e, uint8_t(v0), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        break;
+      }
+      case 2: {
+        uint16_t e = uint16_t(cpu_.excl_value);
+        ok = __atomic_compare_exchange_n(reinterpret_cast<uint16_t*>(h), &e, uint16_t(v0), false, __ATOMIC_SEQ_CST,
+                                         __ATOMIC_SEQ_CST);
+        break;
+      }
+      case 4: {
+        uint32_t e = uint32_t(cpu_.excl_value);
+        ok = __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(h), &e, v0, false, __ATOMIC_SEQ_CST,
+                                         __ATOMIC_SEQ_CST);
+        break;
+      }
+      default: {
+        uint64_t e = cpu_.excl_value;
+        ok = __atomic_compare_exchange_n(reinterpret_cast<uint64_t*>(h), &e, uint64_t(v1) << 32 | v0, false,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        break;
+      }
     }
     cpu_.excl_valid = false;
-    cpu_.r[rd] = 0;
+    cpu_.r[rd] = ok ? 0 : 1;
   }
 
   void write_apsr(uint32_t v, uint32_t mask) {  // mask bit 3: NZCVQ, bit 2: GE
@@ -618,11 +649,12 @@ class Exec {
   void arm_synchronization(uint32_t ins) {
     const uint32_t rn = bits(ins, 19, 16), rt = bits(ins, 15, 12), rt2 = ins & 0xf;
     const uint32_t addr = R(rn);
-    if (!bit(ins, 23)) {  // SWP / SWPB (deprecated, but present in old binaries)
-      int size = bit(ins, 22) ? 1 : 4;
-      uint32_t old = load(addr, size, false);
-      store(addr, size, R(rt2));
-      cpu_.r[rt] = old;
+    if (!bit(ins, 23)) {  // SWP / SWPB (deprecated, but present in old binaries): atomic
+      uint8_t* h = mem_.host(addr);
+      if (bit(ins, 22))
+        cpu_.r[rt] = __atomic_exchange_n(h, uint8_t(R(rt2)), __ATOMIC_SEQ_CST);
+      else
+        cpu_.r[rt] = __atomic_exchange_n(reinterpret_cast<uint32_t*>(h), R(rt2), __ATOMIC_SEQ_CST);
       return;
     }
     static const int kSize[4] = {4, 8, 1, 2};  // word, doubleword, byte, halfword
@@ -794,6 +826,7 @@ class Exec {
     }
     if ((ins & 0xffffff00) == 0xf57ff000) {  // CLREX, DSB, DMB, ISB
       if (bits(ins, 7, 4) == 1) cpu_.excl_valid = false;
+      else __atomic_thread_fence(__ATOMIC_SEQ_CST);  // matters on weakly ordered hosts (ARM64)
       return;
     }
     if (bits(ins, 27, 26) == 1 && bits(ins, 21, 20) == 1 && bits(ins, 15, 12) == 0xf) return;  // PLD/PLDW/PLI
@@ -1172,7 +1205,7 @@ class Exec {
       if (op == 0x3b) {  // CLREX, DSB, DMB, ISB
         uint32_t o = bits(ins, 7, 4);
         if (o == 2) { cpu_.excl_valid = false; return; }
-        if (o >= 4 && o <= 6) return;
+        if (o >= 4 && o <= 6) { __atomic_thread_fence(__ATOMIC_SEQ_CST); return; }
         return undefined("misc control");
       }
       if (op == 0x3c) return branch_interworking(R(bits(ins, 19, 16)));  // BXJ
@@ -1315,7 +1348,15 @@ bool step(Process& p) {
   return p.running();
 }
 
+namespace {
+thread_local Process* t_current = nullptr;
+}
+
+Process* current_thread() { return t_current; }
+
 void run(Process& p) {
+  t_current = &p;
+  set_signal_thread(&p);
   Exec cpu(p);
   GuestSignals& s = p.signals;
   // A guest memory fault the guest handles (SIGSEGV/SIGBUS) longjmps back

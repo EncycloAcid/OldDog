@@ -15,7 +15,11 @@ namespace olddog {
 // Executes exactly one instruction. Returns false once the process stopped.
 bool step(Process& p);
 
-// Runs until the guest exits or stops on something unsupported.
+// Runs until the guest thread exits or stops on something unsupported.
+// Each guest thread runs on its own host thread.
 void run(Process& p);
+
+// The guest thread running on the calling host thread, if any.
+Process* current_thread();
 
 }  // namespace olddog
