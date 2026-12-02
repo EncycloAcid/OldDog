@@ -260,6 +260,13 @@ static void prepare_rootfs(void) {
   if (fd >= 0) S1(NR_close, fd);
 }
 
+static int guest_exists(const char* rel) {
+  char p[PATH_MAX];
+  u8 st[256];
+  join_root(p, rel);
+  return S4(NR_newfstatat, AT_FDCWD, p, st, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
 __attribute__((used, noreturn)) void init_main(u64* sp) {
   int argc = (int)sp[0];
   char** argv = (char**)(sp + 1);
@@ -312,22 +319,22 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
   }
   log_msg("property service listening", "/dev/socket/property_service");
 
-  i64 child_pids[16];
+  struct { i64 pid; const char* name; } children[32];
   int nchildren = 0;
 
   if (binderd_bin) {
     i64 p1 = spawn_binderd(binderd_bin, "/dev/socket/olddog_binder");
     i64 p2 = spawn_binderd(binderd_bin, "/dev/socket/olddog_hwbinder");
     i64 p3 = spawn_binderd(binderd_bin, "/dev/socket/olddog_vndbinder");
-    if (p1 > 0) child_pids[nchildren++] = p1;
-    if (p2 > 0) child_pids[nchildren++] = p2;
-    if (p3 > 0) child_pids[nchildren++] = p3;
+    if (p1 > 0) { children[nchildren].pid = p1; children[nchildren++].name = "binderd(binder)"; }
+    if (p2 > 0) { children[nchildren].pid = p2; children[nchildren++].name = "binderd(hwbinder)"; }
+    if (p3 > 0) { children[nchildren].pid = p3; children[nchildren++].name = "binderd(vndbinder)"; }
     log_msg("binder daemons ready", "binder, hwbinder, vndbinder");
   }
 
   if (display_bin) {
     i64 dp = spawn_display(display_bin);
-    if (dp > 0) child_pids[nchildren++] = dp;
+    if (dp > 0) { children[nchildren].pid = dp; children[nchildren++].name = "olddog-display"; }
     log_msg("display/input bridge started", NULL);
   }
 
@@ -339,6 +346,7 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
       "ANDROID_RUNTIME_ROOT=/apex/com.android.runtime",
       "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
       "ANDROID_BOOTLOGO=1",
+      "LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:/apex/com.android.runtime/lib64",
       NULL,
   };
   (void)envp;
@@ -348,22 +356,40 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
     log_msg("launching guest command", exec_argv[0]);
     main_pid = spawn_in_box(box_bin, exec_argv, guest_env);
   } else if (box_bin) {
-    // Default boot sequence: start servicemanager if present, then /init.
-    char sm_host[PATH_MAX], init_host[PATH_MAX];
-    join_root(sm_host, "/system/bin/servicemanager");
-    join_root(init_host, "/init");
-    if (S4(NR_faccessat, AT_FDCWD, sm_host, 1, 0) == 0) {
-      char* sm_argv[] = { "/system/bin/servicemanager", NULL };
-      i64 smp = spawn_in_box(box_bin, sm_argv, guest_env);
-      if (smp > 0) child_pids[nchildren++] = smp;
-      log_msg("started", "/system/bin/servicemanager");
+    const char* core_services[] = {
+        "/system/bin/logd",
+        "/system/bin/servicemanager",
+        "/system/bin/hwservicemanager",
+        "/system/bin/vndservicemanager",
+        "/system/bin/surfaceflinger",
+        NULL,
+    };
+    for (int i = 0; core_services[i]; ++i) {
+      if (guest_exists(core_services[i])) {
+        char* s_argv[] = { (char*)core_services[i], NULL };
+        i64 spid = spawn_in_box(box_bin, s_argv, guest_env);
+        if (spid > 0 && nchildren < 32) {
+          children[nchildren].pid = spid;
+          children[nchildren++].name = core_services[i];
+        }
+        log_msg("started", core_services[i]);
+      }
     }
-    if (S4(NR_faccessat, AT_FDCWD, init_host, 1, 0) == 0) {
-      char* init_argv[] = { "/init", "second_stage", NULL };
-      log_msg("starting Android init", "/init second_stage");
-      main_pid = spawn_in_box(box_bin, init_argv, guest_env);
+    // Check /system/bin/init directly first (on system-as-root GSIs, /init is a symlink to /system/bin/init).
+    const char* init_path = NULL;
+    if (guest_exists("/system/bin/init")) init_path = "/system/bin/init";
+    else if (guest_exists("/init")) init_path = "/init";
+
+    if (init_path) {
+      char* init_argv[] = { (char*)init_path, "second_stage", NULL };
+      log_msg("starting Android init", init_path);
+      i64 ipid = spawn_in_box(box_bin, init_argv, guest_env);
+      if (ipid > 0 && nchildren < 32) {
+        children[nchildren].pid = ipid;
+        children[nchildren++].name = init_path;
+      }
     } else {
-      log_msg("no /init in rootfs; running property & binder services", NULL);
+      log_msg("no /system/bin/init or /init in rootfs; running core services", NULL);
     }
   }
 
@@ -378,7 +404,6 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
       i64 cfd = S4(NR_accept4, prop_lfd, 0, 0, SOCK_CLOEXEC);
       if (cfd >= 0) handle_prop_client((i32)cfd);
     }
-    // Reap exited children.
     int status = 0;
     i64 w;
     while ((w = S4(NR_wait4, -1, &status, WNOHANG, 0)) > 0) {
@@ -387,12 +412,24 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
         g_stop = 1;
         break;
       }
+      for (int i = 0; i < nchildren; ++i) {
+        if (children[i].pid == w) {
+          puts2("[olddog-init] exited: ");
+          puts2(children[i].name);
+          puts2(" (code=");
+          putnum((status >> 8) & 0xff);
+          puts2(" sig=");
+          putnum(status & 0x7f);
+          puts2(")\n");
+          children[i].pid = -1;
+          break;
+        }
+      }
     }
   }
 
-  // Cleanly terminate helper daemons on exit.
   for (int i = 0; i < nchildren; ++i) {
-    if (child_pids[i] > 0) S2(NR_kill, child_pids[i], SIGTERM);
+    if (children[i].pid > 0) S2(NR_kill, children[i].pid, SIGTERM);
   }
   S1(NR_close, prop_lfd);
   S1(NR_exit_group, exit_code);

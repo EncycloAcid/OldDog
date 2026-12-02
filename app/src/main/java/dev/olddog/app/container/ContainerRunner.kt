@@ -8,9 +8,19 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+data class BootServicesState(
+    val properties: Boolean = false,
+    val binder: Boolean = false,
+    val display: Boolean = false,
+    val serviceManager: Boolean = false,
+    val surfaceFlinger: Boolean = false,
+    val androidInit: Boolean = false,
+)
+
 /**
  * Launches and supervises the OldDog native container engine (olddog-init,
- * olddog-box, olddog-binderd, olddog-display) packaged in nativeLibraryDir.
+ * olddog-box, olddog-binderd, olddog-display, gralloc/hwcomposer HALs)
+ * packaged in nativeLibraryDir.
  */
 class ContainerRunner(
     private val context: Context,
@@ -21,6 +31,9 @@ class ContainerRunner(
 
     private val _status = MutableStateFlow("Starting container…")
     val status: StateFlow<String> = _status.asStateFlow()
+
+    private val _services = MutableStateFlow(BootServicesState())
+    val services: StateFlow<BootServicesState> = _services.asStateFlow()
 
     private var process: Process? = null
     private var readerThread: Thread? = null
@@ -36,7 +49,7 @@ class ContainerRunner(
         if (missing.isNotEmpty()) {
             val msg = "Missing container binaries in ${libDir.absolutePath}: ${missing.joinToString { it.name }}"
             appendLog(msg)
-            _status.value = "Error: container binaries missing (ARM64 device required)"
+            _status.value = "Error: ARM64 device required"
             return
         }
 
@@ -49,7 +62,7 @@ class ContainerRunner(
             "--binderd", binderdBin.absolutePath,
             "--display", displayBin.absolutePath,
         )
-        appendLog("Launching: ${cmd.joinToString(" ")}")
+        appendLog("Launching container in ${rootfsDir.name}…")
 
         try {
             val proc = ProcessBuilder(cmd)
@@ -57,17 +70,13 @@ class ContainerRunner(
                 .redirectErrorStream(true)
                 .start()
             process = proc
-            _status.value = "Booting ROM…"
+            _status.value = "Booting container…"
 
             readerThread = Thread({
                 try {
                     proc.inputStream.bufferedReader().forEachLine { line ->
                         appendLog(line)
-                        if (line.contains("starting Android init")) {
-                            _status.value = "Android init running"
-                        } else if (line.contains("display/input bridge started")) {
-                            _status.value = "Display & Binder ready"
-                        }
+                        updateServiceState(line)
                     }
                     val code = proc.waitFor()
                     appendLog("[olddog] container exited with code $code")
@@ -81,7 +90,35 @@ class ContainerRunner(
             }
         } catch (t: Throwable) {
             appendLog("Failed to start container: ${t.message}")
-            _status.value = "Failed to start: ${t.message}"
+            _status.value = "Failed to start"
+        }
+    }
+
+    private fun updateServiceState(line: String) {
+        when {
+            line.contains("property service listening") -> {
+                _services.update { it.copy(properties = true) }
+                _status.value = "Properties ready"
+            }
+            line.contains("binder daemons ready") -> {
+                _services.update { it.copy(binder = true) }
+                _status.value = "Binder ready"
+            }
+            line.contains("display/input bridge started") -> {
+                _services.update { it.copy(display = true) }
+                _status.value = "Display & Input ready"
+            }
+            line.contains("started: /system/bin/servicemanager") -> {
+                _services.update { it.copy(serviceManager = true) }
+            }
+            line.contains("started: /system/bin/surfaceflinger") -> {
+                _services.update { it.copy(surfaceFlinger = true) }
+                _status.value = "Starting SurfaceFlinger…"
+            }
+            line.contains("starting Android init") -> {
+                _services.update { it.copy(androidInit = true) }
+                _status.value = "Android init running"
+            }
         }
     }
 
@@ -112,7 +149,7 @@ class ContainerRunner(
 
     private fun appendLog(line: String) {
         _logs.update { prev ->
-            if (prev.size >= 400) prev.drop(prev.size - 399) + line else prev + line
+            if (prev.size >= 500) prev.drop(prev.size - 499) + line else prev + line
         }
     }
 }
