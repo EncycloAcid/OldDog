@@ -17,6 +17,7 @@ add_library(olddog_translator STATIC
   src/signals.cpp
   src/runtime.cpp
   src/jni_bridge.cpp
+  src/jit_arm64.cpp
 )
 set_target_properties(olddog_translator PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Guest rounding modes are applied with fesetround around single operations.

@@ -18,6 +18,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -74,6 +75,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.olddog.app.container.BootServicesState
 import dev.olddog.app.container.ContainerRunner
@@ -83,7 +87,9 @@ import dev.olddog.app.ui.theme.OldDogTheme
 import java.io.File
 
 /**
- * Full-screen Material 3 Expressive display & input host for a booted Android ROM.
+ * True edge-to-edge immersive full-screen display & input host for a booted
+ * Android ROM. Runs the container framebuffer at the phone's exact aspect ratio
+ * with a collapsible floating control pill so the guest feels almost native.
  */
 class RomBootActivity : ComponentActivity() {
     private lateinit var runner: ContainerRunner
@@ -93,6 +99,10 @@ class RomBootActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
 
         val romName = intent.getStringExtra(EXTRA_ROM_NAME) ?: "Android ROM"
         val rootfsPath = intent.getStringExtra(EXTRA_ROOTFS_PATH)
@@ -154,19 +164,16 @@ private fun BootScreen(
     val services by runner.services.collectAsStateWithLifecycle()
     val compositorActive by displayBridge.compositorActive.collectAsStateWithLifecycle()
     var showConsole by remember { mutableStateOf(false) }
+    var showControls by remember { mutableStateOf(false) }
 
     Box(
         Modifier
             .fillMaxSize()
-            .background(Color(0xFF0E1014))
-            .statusBarsPadding()
-            .navigationBarsPadding(),
+            .background(Color.Black),
     ) {
-        // Full-bleed container framebuffer SurfaceView
+        // Edge-to-edge full-screen container framebuffer (zero black bars at native aspect ratio)
         AndroidView(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(top = 64.dp, bottom = 68.dp),
+            modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 SurfaceView(ctx).apply {
                     holder.addCallback(object : SurfaceHolder.Callback {
@@ -182,7 +189,7 @@ private fun BootScreen(
             },
         )
 
-        // Centered Material 3 Expressive boot status card (auto-hides when SurfaceFlinger draws)
+        // Centered Material 3 Expressive boot status card (auto-hides once SurfaceFlinger draws)
         AnimatedVisibility(
             visible = !showConsole && !compositorActive,
             enter = fadeIn(),
@@ -228,8 +235,10 @@ private fun BootScreen(
                     ServicePills(services)
                     Row(
                         Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        TextButton(onClick = onStop) { Text("Stop") }
                         TextButton(onClick = { showConsole = true }) {
                             Text("View boot log (${logs.size})")
                         }
@@ -238,53 +247,78 @@ private fun BootScreen(
             }
         }
 
-        // Top floating Material 3 pill header
+        // Minimal translucent corner trigger pill (keeps 100% of screen free for native feel)
         Surface(
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.9f),
-            tonalElevation = 4.dp,
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(12.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .clickable { showControls = !showControls },
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.72f),
         ) {
             Row(
-                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        romName,
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        status,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                FilledTonalIconButton(
-                    onClick = { showConsole = !showConsole },
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = if (showConsole) MaterialTheme.colorScheme.primaryContainer
-                        else MaterialTheme.colorScheme.surfaceContainerLow,
-                    ),
+                Box(
+                    Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(if (compositorActive) Color(0xFF4ADE80) else MaterialTheme.colorScheme.primary),
+                )
+                Text("OldDog", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+
+        // Expandable floating quick-controls overlay (Back / Home / Recents / Log / Stop)
+        AnimatedVisibility(
+            visible = showControls,
+            enter = fadeIn() + slideInVertically { -it / 2 },
+            exit = fadeOut() + slideOutVertically { -it / 2 },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 52.dp, start = 16.dp, end = 16.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(28.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.94f),
+                tonalElevation = 6.dp,
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(Icons.Filled.Info, contentDescription = "Toggle boot console")
-                }
-                Spacer(Modifier.size(4.dp))
-                FilledTonalIconButton(
-                    onClick = onStop,
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                    ),
-                ) {
-                    Icon(Icons.Filled.Close, contentDescription = "Stop ROM")
+                    IconButton(onClick = { inputBridge.sendKey(InputBridge.KEY_BACK) }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                    IconButton(onClick = { inputBridge.sendKey(InputBridge.KEY_HOME) }) {
+                        Icon(Icons.Filled.Home, contentDescription = "Home")
+                    }
+                    IconButton(onClick = { inputBridge.sendKey(InputBridge.KEY_APPSELECT) }) {
+                        Icon(Icons.Filled.Menu, contentDescription = "Recents")
+                    }
+                    FilledTonalIconButton(
+                        onClick = {
+                            showConsole = !showConsole
+                            showControls = false
+                        },
+                    ) {
+                        Icon(Icons.Filled.Info, contentDescription = "Boot console")
+                    }
+                    FilledTonalIconButton(
+                        onClick = onStop,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        ),
+                    ) {
+                        Icon(Icons.Filled.Close, contentDescription = "Stop ROM")
+                    }
                 }
             }
         }
@@ -296,7 +330,8 @@ private fun BootScreen(
             exit = slideOutVertically { it } + fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(start = 12.dp, end = 12.dp, bottom = 72.dp),
+                .navigationBarsPadding()
+                .padding(12.dp),
         ) {
             Surface(
                 shape = RoundedCornerShape(24.dp),
@@ -358,35 +393,6 @@ private fun BootScreen(
                             )
                         }
                     }
-                }
-            }
-        }
-
-        // Bottom floating Material 3 navigation bar -> InputBridge
-        Surface(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 8.dp),
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.92f),
-            tonalElevation = 4.dp,
-        ) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = { inputBridge.sendKey(InputBridge.KEY_BACK) }) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                }
-                IconButton(onClick = { inputBridge.sendKey(InputBridge.KEY_HOME) }) {
-                    Icon(Icons.Filled.Home, contentDescription = "Home")
-                }
-                IconButton(onClick = { inputBridge.sendKey(InputBridge.KEY_APPSELECT) }) {
-                    Icon(Icons.Filled.Menu, contentDescription = "Recents")
                 }
             }
         }

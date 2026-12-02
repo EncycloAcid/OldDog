@@ -55,14 +55,26 @@ class ContainerRunner(
 
         installGraphicsHals(libDir)
 
+        // Match the phone's exact aspect ratio (clamped to 720px short edge for crisp, fast compositing).
+        val dm = context.resources.displayMetrics
+        val rawW = dm.widthPixels.coerceAtLeast(360)
+        val rawH = dm.heightPixels.coerceAtLeast(640)
+        val scale = if (minOf(rawW, rawH) > 720) 720f / minOf(rawW, rawH) else 1f
+        val fbW = ((rawW * scale).toInt() and 0x7ffffff0).coerceAtLeast(360)
+        val fbH = ((rawH * scale).toInt() and 0x7ffffff0).coerceAtLeast(640)
+        val fbDpi = (dm.densityDpi * scale).toInt().coerceIn(160, 480)
+
         val cmd = listOf(
             initBin.absolutePath,
             "--root", rootfsDir.absolutePath,
             "--box", boxBin.absolutePath,
             "--binderd", binderdBin.absolutePath,
             "--display", displayBin.absolutePath,
+            "--width", fbW.toString(),
+            "--height", fbH.toString(),
+            "--dpi", fbDpi.toString(),
         )
-        appendLog("Launching container in ${rootfsDir.name}…")
+        appendLog("Launching container in ${rootfsDir.name} (${fbW}x${fbH} @ ${fbDpi}dpi)…")
 
         try {
             val proc = ProcessBuilder(cmd)

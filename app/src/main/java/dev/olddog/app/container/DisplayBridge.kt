@@ -66,6 +66,7 @@ class DisplayBridge(private val rootfsDir: File) {
             mapped.order(ByteOrder.LITTLE_ENDIAN)
 
             var lastSeq = -1L
+            var idleTicks = 0
             while (running.get()) {
                 val magic = mapped.getInt(0)
                 if (magic != FB_MAGIC) {
@@ -96,6 +97,7 @@ class DisplayBridge(private val rootfsDir: File) {
 
                 if (seq != lastSeq) {
                     lastSeq = seq
+                    idleTicks = 0
                     val bmp = bitmap?.takeIf { it.width == w && it.height == h }
                         ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
                             bitmap?.recycle()
@@ -108,7 +110,7 @@ class DisplayBridge(private val rootfsDir: File) {
                     }.slice()
                     bmp.copyPixelsFromBuffer(slice)
 
-                    val canvas = holder.lockCanvas()
+                    val canvas = runCatching { holder.lockHardwareCanvas() }.getOrNull() ?: holder.lockCanvas()
                     if (canvas != null) {
                         try {
                             canvas.drawColor(Color.BLACK)
@@ -118,8 +120,11 @@ class DisplayBridge(private val rootfsDir: File) {
                             holder.unlockCanvasAndPost(canvas)
                         }
                     }
+                } else {
+                    idleTicks++
                 }
-                Thread.sleep(16)
+                // Adaptive frame pacing: 4ms when animating (up to 120Hz), 14ms when idle.
+                Thread.sleep(if (idleTicks < 10) 4L else 14L)
             }
         } catch (_: InterruptedException) {
             // Normal shutdown

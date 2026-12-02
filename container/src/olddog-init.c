@@ -208,10 +208,18 @@ static i64 spawn_binderd(const char* binderd_bin, const char* rel_sock) {
   return pid;
 }
 
-static i64 spawn_display(const char* display_bin) {
+static i64 spawn_display(const char* display_bin, const char* w, const char* h, const char* dpi) {
   i64 pid = sys_fork();
   if (pid == 0) {
-    char* argv[] = { (char*)display_bin, "--root", g_root, NULL };
+    char* argv[12];
+    int k = 0;
+    argv[k++] = (char*)display_bin;
+    argv[k++] = "--root";
+    argv[k++] = g_root;
+    if (w) { argv[k++] = "--width"; argv[k++] = (char*)w; }
+    if (h) { argv[k++] = "--height"; argv[k++] = (char*)h; }
+    if (dpi) { argv[k++] = "--dpi"; argv[k++] = (char*)dpi; }
+    argv[k] = NULL;
     char* envp[] = { NULL };
     S3(NR_execve, display_bin, argv, envp);
     S1(NR_exit_group, 127);
@@ -275,6 +283,9 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
   const char* box_bin = NULL;
   const char* binderd_bin = NULL;
   const char* display_bin = NULL;
+  const char* disp_w = NULL;
+  const char* disp_h = NULL;
+  const char* disp_dpi = NULL;
   char** exec_argv = NULL;
 
   for (int i = 1; i < argc; ++i) {
@@ -290,6 +301,12 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
       binderd_bin = argv[++i];
     } else if (seq(argv[i], "--display") && i + 1 < argc) {
       display_bin = argv[++i];
+    } else if (seq(argv[i], "--width") && i + 1 < argc) {
+      disp_w = argv[++i];
+    } else if (seq(argv[i], "--height") && i + 1 < argc) {
+      disp_h = argv[++i];
+    } else if (seq(argv[i], "--dpi") && i + 1 < argc) {
+      disp_dpi = argv[++i];
     } else if (seq(argv[i], "--exec") && i + 1 < argc) {
       exec_argv = &argv[i + 1];
       break;
@@ -297,7 +314,7 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
   }
 
   if (!g_root_len) {
-    puts2("usage: olddog-init --root DIR [--box BIN] [--binderd BIN] [--display BIN] [--exec CMD...]\n");
+    puts2("usage: olddog-init --root DIR [--box BIN] [--binderd BIN] [--display BIN] [--width W] [--height H] [--dpi D] [--exec CMD...]\n");
     S1(NR_exit_group, 2);
   }
 
@@ -308,6 +325,7 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
     log_msg("property area init failed", NULL);
     S1(NR_exit_group, 1);
   }
+  if (disp_dpi) prop_area_set(g_prop_area, "ro.sf.lcd_density", disp_dpi);
   log_msg("property area ready", "/dev/__properties__/u:object_r:default_prop:s0");
 
   char prop_sock[PATH_MAX];
@@ -333,7 +351,7 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
   }
 
   if (display_bin) {
-    i64 dp = spawn_display(display_bin);
+    i64 dp = spawn_display(display_bin, disp_w, disp_h, disp_dpi);
     if (dp > 0) { children[nchildren].pid = dp; children[nchildren++].name = "olddog-display"; }
     log_msg("display/input bridge started", NULL);
   }

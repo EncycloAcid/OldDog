@@ -93,7 +93,7 @@ static int render_boot_frame(struct od_fb_header* hdr, u8* base, u32 tick,
 __attribute__((used, noreturn)) void display_main(u64* sp) {
   int argc = (int)sp[0];
   char** argv = (char**)(sp + 1);
-  u32 width = 540, height = 960;
+  u32 width = 540, height = 960, dpi = 320;
 
   for (int i = 1; i < argc; ++i) {
     if (seq(argv[i], "--root") && i + 1 < argc) {
@@ -106,12 +106,15 @@ __attribute__((used, noreturn)) void display_main(u64* sp) {
       width = parse_u32(argv[++i]);
     } else if (seq(argv[i], "--height") && i + 1 < argc) {
       height = parse_u32(argv[++i]);
+    } else if (seq(argv[i], "--dpi") && i + 1 < argc) {
+      dpi = parse_u32(argv[++i]);
     }
   }
   if (!g_root_len || width == 0 || height == 0) {
-    puts2("usage: olddog-display --root DIR [--width W] [--height H]\n");
+    puts2("usage: olddog-display --root DIR [--width W] [--height H] [--dpi D]\n");
     S1(NR_exit_group, 2);
   }
+  if (dpi == 0) dpi = 320;
 
   u32 stride = width * 4u;
   u64 total_size = OD_FB_HEADER_SIZE + (u64)stride * height * 2u;
@@ -139,7 +142,7 @@ __attribute__((used, noreturn)) void display_main(u64* sp) {
   hdr->height = height;
   hdr->stride = stride;
   hdr->format = OD_FB_FMT_RGBA8888;
-  hdr->dpi = 320;
+  hdr->dpi = dpi;
   hdr->active_buffer = 0;
   hdr->frame_seq = 0;
 
