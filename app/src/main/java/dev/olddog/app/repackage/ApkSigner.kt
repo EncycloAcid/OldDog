@@ -3,6 +3,7 @@ package dev.olddog.app.repackage
 
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.math.BigInteger
 import java.nio.ByteBuffer
@@ -14,19 +15,18 @@ import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.Signature
 import java.security.spec.PKCS8EncodedKeySpec
-import java.security.spec.X509EncodedKeySpec
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
 /**
- * Pure-Kotlin APK Signature Scheme v2 signer (no BouncyCastle or apksig dependency).
+ * Pure-Kotlin streaming APK Signature Scheme v2 signer (no BouncyCastle or apksig dependency).
  *
- * Generates and persists a local 2048-bit RSA keypair + self-signed X.509v3
- * certificate in DER format, computes 1 MiB chunked SHA-256 ZIP digests per
- * AOSP APK Signature Scheme v2, and inserts the APK Signing Block right before
- * the ZIP Central Directory.
+ * Generates and persists a local 2048-bit RSA keypair + RFC 5280-compliant self-signed X.509v3
+ * certificate, computes 1 MiB chunked SHA-256 ZIP digests by streaming from disk (safe for
+ * multi-hundred-MB APKs), and inserts the APK Signing Block right before the ZIP Central Directory.
  */
 object ApkSigner {
     private const val APK_SIG_BLOCK_ID_V2 = 0x7109871a
@@ -43,9 +43,9 @@ object ApkSigner {
     /** Loads or creates a persistent local RSA-2048 signing identity in [storeDir]. */
     fun loadOrCreateIdentity(storeDir: File): SigningIdentity {
         storeDir.mkdirs()
-        val privFile = File(storeDir, "olddog_key.pk8")
-        val pubFile = File(storeDir, "olddog_key.spki")
-        val certFile = File(storeDir, "olddog_cert.der")
+        val privFile = File(storeDir, "olddog_key_v2.pk8")
+        val pubFile = File(storeDir, "olddog_key_v2.spki")
+        val certFile = File(storeDir, "olddog_cert_v2.der")
 
         if (privFile.exists() && pubFile.exists() && certFile.exists()) {
             val kf = KeyFactory.getInstance("RSA")
@@ -63,25 +63,37 @@ object ApkSigner {
         return SigningIdentity(kp.private, pubDer, certDer)
     }
 
-    /** Applies an APK Signature Scheme v2 block to [apkFile] in place. */
+    /** Applies an APK Signature Scheme v2 block to [apkFile] using streaming I/O. */
     fun signV2(apkFile: File, id: SigningIdentity) {
-        val allBytes = apkFile.readBytes()
-        val eocdOff = findEocdOffset(allBytes)
-        require(eocdOff >= 0) { "Invalid ZIP: EOCD not found" }
+        val fileLen = apkFile.length()
+        require(fileLen >= 22) { "Invalid ZIP: file too small ($fileLen bytes)" }
 
-        val eocdBb = ByteBuffer.wrap(allBytes, eocdOff, allBytes.size - eocdOff)
-            .slice()
-            .order(ByteOrder.LITTLE_ENDIAN)
-        val cdSize = eocdBb.getInt(12)
-        val cdOff = eocdBb.getInt(16)
-        require(cdOff >= 0 && cdOff + cdSize <= eocdOff) { "Invalid ZIP Central Directory bounds" }
+        val tailLen = minOf(fileLen, 65557L).toInt()
+        val tailStart = fileLen - tailLen
+        val tail = ByteArray(tailLen)
 
-        val sec1 = allBytes.copyOfRange(0, cdOff)
-        val sec3 = allBytes.copyOfRange(cdOff, eocdOff)
-        val sec4 = allBytes.copyOfRange(eocdOff, allBytes.size)
-        // Per APK Signature Scheme v2, EOCD's CD offset is zeroed when computing digest
-        // (actually set to cdOff, which equals section 1 size before signing block insertion).
-        val digest = computeV2Digest(sec1, sec3, sec4)
+        val eocdOff: Long
+        val cdOff: Long
+        val cdSize: Long
+        val eocdBytes: ByteArray
+        val digest: ByteArray
+
+        RandomAccessFile(apkFile, "r").use { raf ->
+            raf.seek(tailStart)
+            raf.readFully(tail)
+            val relEocd = findEocdOffset(tail)
+            require(relEocd >= 0) { "Invalid ZIP: EOCD not found" }
+            eocdOff = tailStart + relEocd
+            eocdBytes = tail.copyOfRange(relEocd, tailLen)
+
+            val eocdBb = ByteBuffer.wrap(eocdBytes).order(ByteOrder.LITTLE_ENDIAN)
+            cdSize = eocdBb.getInt(12).toLong() and 0xffffffffL
+            cdOff = eocdBb.getInt(16).toLong() and 0xffffffffL
+            require(cdOff >= 0 && cdOff + cdSize <= eocdOff) { "Invalid ZIP Central Directory bounds" }
+
+            // Per APK Signature Scheme v2, EOCD's CD offset equals section 1 size (cdOff) during digest.
+            digest = computeV2DigestStreaming(raf, cdOff, eocdOff, eocdBytes)
+        }
 
         val signedData = buildSignedData(digest, id.certDer)
         val signatureBytes = Signature.getInstance("SHA256withRSA").run {
@@ -94,21 +106,63 @@ object ApkSigner {
         val signingBlock = buildApkSigningBlock(v2Value)
 
         // Update EOCD Central Directory offset to account for inserted signing block.
-        val newEocd = sec4.copyOf()
-        ByteBuffer.wrap(newEocd).order(ByteOrder.LITTLE_ENDIAN).putInt(16, cdOff + signingBlock.size)
+        val newEocd = eocdBytes.copyOf()
+        ByteBuffer.wrap(newEocd).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(16, (cdOff + signingBlock.size).toInt())
 
-        RandomAccessFile(apkFile, "rw").use { raf ->
-            raf.setLength(0)
-            raf.write(sec1)
-            raf.write(signingBlock)
-            raf.write(sec3)
-            raf.write(newEocd)
+        val tmpFile = File(apkFile.parentFile ?: File("."), "${apkFile.name}.signing")
+        try {
+            RandomAccessFile(apkFile, "r").use { raf ->
+                FileOutputStream(tmpFile).use { fos ->
+                    copyRange(raf, 0L, cdOff, fos)
+                    fos.write(signingBlock)
+                    copyRange(raf, cdOff, eocdOff - cdOff, fos)
+                    fos.write(newEocd)
+                }
+            }
+            if (!tmpFile.renameTo(apkFile)) {
+                tmpFile.copyTo(apkFile, overwrite = true)
+                tmpFile.delete()
+            }
+        } catch (t: Throwable) {
+            tmpFile.delete()
+            throw t
         }
     }
 
-    private fun computeV2Digest(sec1: ByteArray, sec3: ByteArray, sec4: ByteArray): ByteArray {
+    private fun computeV2DigestStreaming(
+        raf: RandomAccessFile,
+        cdOff: Long,
+        eocdOff: Long,
+        eocdBytes: ByteArray,
+    ): ByteArray {
         val chunkDigests = mutableListOf<ByteArray>()
-        fun hashSection(data: ByteArray) {
+        val ioBuf = ByteArray(128 * 1024)
+
+        fun hashRange(start: Long, length: Long) {
+            var remaining = length
+            raf.seek(start)
+            while (remaining > 0L) {
+                val chunkLen = minOf(CHUNK_SIZE.toLong(), remaining).toInt()
+                val md = MessageDigest.getInstance("SHA-256")
+                val prefix = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
+                    .put(0xa5.toByte())
+                    .putInt(chunkLen)
+                    .array()
+                md.update(prefix)
+                var leftInChunk = chunkLen
+                while (leftInChunk > 0) {
+                    val n = raf.read(ioBuf, 0, minOf(ioBuf.size, leftInChunk))
+                    require(n > 0) { "Unexpected EOF while hashing APK" }
+                    md.update(ioBuf, 0, n)
+                    leftInChunk -= n
+                }
+                chunkDigests.add(md.digest())
+                remaining -= chunkLen
+            }
+        }
+
+        fun hashBytes(data: ByteArray) {
             var off = 0
             while (off < data.size) {
                 val len = minOf(CHUNK_SIZE, data.size - off)
@@ -123,9 +177,10 @@ object ApkSigner {
                 off += len
             }
         }
-        hashSection(sec1)
-        hashSection(sec3)
-        hashSection(sec4)
+
+        hashRange(0L, cdOff)
+        hashRange(cdOff, eocdOff - cdOff)
+        hashBytes(eocdBytes)
 
         val topMd = MessageDigest.getInstance("SHA-256")
         val topPrefix = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
@@ -135,6 +190,18 @@ object ApkSigner {
         topMd.update(topPrefix)
         for (d in chunkDigests) topMd.update(d)
         return topMd.digest()
+    }
+
+    private fun copyRange(raf: RandomAccessFile, start: Long, length: Long, fos: FileOutputStream) {
+        val buf = ByteArray(128 * 1024)
+        var remaining = length
+        raf.seek(start)
+        while (remaining > 0L) {
+            val n = raf.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+            require(n > 0) { "Unexpected EOF while writing signed APK" }
+            fos.write(buf, 0, n)
+            remaining -= n
+        }
     }
 
     private fun buildSignedData(digest: ByteArray, certDer: ByteArray): ByteArray {
@@ -183,7 +250,8 @@ object ApkSigner {
             if (bytes[i] == 0x50.toByte() && bytes[i + 1] == 0x4b.toByte() &&
                 bytes[i + 2] == 0x05.toByte() && bytes[i + 3] == 0x06.toByte()
             ) {
-                return i
+                val commentLen = ((bytes[i + 20].toInt() and 0xff) or ((bytes[i + 21].toInt() and 0xff) shl 8))
+                if (i + 22 + commentLen == bytes.size) return i
             }
         }
         return -1
@@ -194,7 +262,7 @@ object ApkSigner {
     private fun lengthPrefixed(data: ByteArray): ByteArray =
         ByteArrayOutputStream(4 + data.size).apply { write(u32le(data.size)); write(data) }.toByteArray()
 
-    // ---- Minimal ASN.1 DER X.509v3 self-signed certificate builder -----------
+    // ---- Minimal RFC 5280 ASN.1 DER X.509v3 self-signed certificate builder --
 
     private fun buildSelfSignedCertDer(kp: KeyPair): ByteArray {
         val sha256WithRsaOid = derSeq(
@@ -207,8 +275,9 @@ object ApkSigner {
         )
         val name = derSeq(derSet(cnAttr))
         val now = System.currentTimeMillis()
-        val notBefore = derUtcTime(Date(now - 86_400_000L))
-        val notAfter = derUtcTime(Date(now + 25L * 365 * 86_400_000L))
+        val notBefore = derTime(Date(now - 86_400_000L))
+        // 20-year validity; uses GeneralizedTime automatically if year >= 2050 per RFC 5280.
+        val notAfter = derTime(Date(now + 20L * 365 * 86_400_000L))
         val validity = derSeq(notBefore, notAfter)
 
         val tbs = derSeq(
@@ -258,9 +327,18 @@ object ApkSigner {
     private fun derBitString(bytes: ByteArray): ByteArray =
         derTlv(0x03, ByteArray(bytes.size + 1).also { bytes.copyInto(it, 1) })
 
-    private fun derUtcTime(d: Date): ByteArray {
-        val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
-        return derTlv(0x17, fmt.format(d).toByteArray(Charsets.US_ASCII))
+    /** Emits ASN.1 UTCTime (0x17) for 1950-2049 and GeneralizedTime (0x18) for >= 2050 per RFC 5280. */
+    private fun derTime(d: Date): ByteArray {
+        val tz = TimeZone.getTimeZone("UTC")
+        val cal = Calendar.getInstance(tz).apply { time = d }
+        val year = cal.get(Calendar.YEAR)
+        return if (year in 1950..2049) {
+            val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply { timeZone = tz }
+            derTlv(0x17, fmt.format(d).toByteArray(Charsets.US_ASCII))
+        } else {
+            val fmt = SimpleDateFormat("yyyyMMddHHmmss'Z'", Locale.US).apply { timeZone = tz }
+            derTlv(0x18, fmt.format(d).toByteArray(Charsets.US_ASCII))
+        }
     }
 
     private fun derOid(nodes: IntArray): ByteArray {

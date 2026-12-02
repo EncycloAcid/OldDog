@@ -20,15 +20,21 @@ class ApkInspector(private val context: Context) {
 
     suspend fun inspect(uri: Uri): ApkFacts = withContext(Dispatchers.IO) {
         val file = File(context.cacheDir, "inspect.apk")
-        context.contentResolver.openInputStream(uri).use { input ->
-            requireNotNull(input) { "Couldn't open the selected file" }
-            file.outputStream().use { input.copyTo(it) }
-        }
         try {
-            inspectFile(file)
+            inspectAndCache(uri, file)
         } finally {
             file.delete()
         }
+    }
+
+    /** Copies [uri] to [destFile] and inspects it without deleting [destFile], avoiding expired content URI grants. */
+    suspend fun inspectAndCache(uri: Uri, destFile: File): ApkFacts = withContext(Dispatchers.IO) {
+        destFile.parentFile?.mkdirs()
+        context.contentResolver.openInputStream(uri).use { input ->
+            requireNotNull(input) { "Couldn't open the selected file" }
+            destFile.outputStream().use { input.copyTo(it, 128 * 1024) }
+        }
+        inspectFile(destFile)
     }
 
     private fun inspectFile(file: File): ApkFacts {

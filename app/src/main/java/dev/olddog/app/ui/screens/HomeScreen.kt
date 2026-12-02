@@ -1,5 +1,13 @@
 package dev.olddog.app.ui.screens
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageInstaller
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -30,12 +38,14 @@ import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,6 +54,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.olddog.app.compat.CompatReport
 import dev.olddog.app.compat.DeviceProfile
@@ -58,10 +69,40 @@ import dev.olddog.app.ui.HomeViewModel
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun HomeScreen(vm: HomeViewModel) {
+    val context = LocalContext.current
     val state by vm.state.collectAsStateWithLifecycle()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(vm::check)
     }
+
+    // Receive Android PackageInstaller session callbacks (user confirmation, success, exact failure reason).
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context, intent: Intent) {
+                val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+                if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                    val confirmIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                    }
+                    if (confirmIntent != null) {
+                        confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { ctx.startActivity(confirmIntent) }
+                            .onFailure { vm.onInstallResult(PackageInstaller.STATUS_FAILURE, it.message) }
+                    }
+                } else {
+                    val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+                    vm.onInstallResult(status, message)
+                }
+            }
+        }
+        val filter = IntentFilter(ApkRepackager.ACTION_INSTALL_RESULT)
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
+    }
+
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     Scaffold(
@@ -161,6 +202,10 @@ private fun IntroCard() {
 private fun ReportCard(state: CheckState.Done, vm: HomeViewModel) {
     val context = LocalContext.current
     val report = state.report
+    val saveLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/vnd.android.package-archive"),
+    ) { uri -> uri?.let(vm::savePatchedApk) }
+
     val (title, container) = when (report.verdict) {
         Verdict.RUNS_NATIVELY -> "Should run on this phone" to MaterialTheme.colorScheme.tertiaryContainer
         Verdict.NEEDS_ENGINE -> "Needs OldDog's engine" to MaterialTheme.colorScheme.secondaryContainer
@@ -192,25 +237,65 @@ private fun ReportCard(state: CheckState.Done, vm: HomeViewModel) {
                     }
                 }
             }
+            state.installMessage?.let { msg ->
+                Text(
+                    msg,
+                    color = if (state.installSucceeded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
             state.repackageError?.let { err ->
                 Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
 
             Row(
                 Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Button(
+                if (state.installSucceeded && f.packageName != null) {
+                    Button(
+                        onClick = {
+                            context.packageManager.getLaunchIntentForPackage(f.packageName)?.let {
+                                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                context.startActivity(it)
+                            }
+                        },
+                    ) {
+                        Text("Open app")
+                    }
+                } else {
+                    Button(
+                        enabled = !state.repackaging && !state.installing && !f.isSplitOnly,
+                        onClick = {
+                            vm.repackageAndInstall {
+                                val settingsIntent = Intent(
+                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:${context.packageName}"),
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                runCatching { context.startActivity(settingsIntent) }
+                            }
+                        },
+                    ) {
+                        Text(
+                            when {
+                                state.repackaging -> "Patching…"
+                                state.installing -> "Installing…"
+                                else -> "Patch & Install"
+                            },
+                        )
+                    }
+                }
+                OutlinedButton(
                     enabled = !state.repackaging && !f.isSplitOnly,
                     onClick = {
-                        vm.repackageAndInstall { res ->
-                            context.startActivity(ApkRepackager.installIntent(context, res.outputApk))
-                        }
+                        val base = (f.packageName ?: f.label ?: "app").replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                        saveLauncher.launch("${base}-olddog.apk")
                     },
                 ) {
-                    Text(if (state.repackaging) "Patching…" else "Patch & Install")
+                    Text("Save APK")
                 }
+                Spacer(Modifier.weight(1f))
                 TextButton(onClick = vm::reset) { Text("Done") }
             }
         }
