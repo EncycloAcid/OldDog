@@ -394,7 +394,12 @@ static i64 binder_ioctl(BinderFd* bf, u64 cmd, u64 arg) {
 
 struct open_how { u64 flags, mode, resolve; };
 enum { RESOLVE_NO_MAGICLINKS = 0x02, RESOLVE_IN_ROOT = 0x10, F_DUPFD_CLOEXEC = 1030 };
+#if defined(__aarch64__)
+// Android's app seccomp policy does not allow openat2; use the seccomp-safe openat resolver.
+static int g_fast = 0;
+#else
 static int g_fast = 1;          // cleared if the kernel has no openat2
+#endif
 static i64 g_rootfd = -1;
 
 // The root directory stays open at this fd number. The seccomp filter traps
@@ -687,7 +692,14 @@ __attribute__((noreturn)) static void exec_guest(const char* guest_path, char** 
   u64 entry = exe.entry, interp_base = 0;
   if (exe.interp[0]) {
     char ihost[PATH_MAX];
-    if (resolve("/", exe.interp, 1, ihost) || load_elf(ihost, &interp)) die("can't load interpreter", exe.interp);
+    int rr = resolve("/", exe.interp, 1, ihost);
+    int lr = rr ? rr : load_elf(ihost, &interp);
+    if (lr) {
+      puts2("olddog-box: error "); putnum(lr); puts2(" loading interp "); puts2(exe.interp);
+      if (!rr) { puts2(" -> "); puts2(ihost); }
+      puts2("\n");
+      die("can't load interpreter", exe.interp);
+    }
     entry = interp.entry;
     interp_base = interp.base;
   }
@@ -790,8 +802,8 @@ static void on_sigsys(int sig, void* info, void* uc) {
         r = S4(NR_openat2, rfd, a[1], &how, sizeof how);
         break;
       }
-      if (FAILED(x = AT1(a[0], a[1], 1, p1))) { r = x; break; }
-      r = S4(NR_openat2, AT_FDCWD, p1, a[2], a[3]);
+      if (FAILED(x = AT1(a[0], a[1], !(h->flags & O_NOFOLLOW), p1))) { r = x; break; }
+      r = S4(NR_openat, AT_FDCWD, p1, (i64)h->flags, (i64)h->mode);
       break;
     }
     case NR_openat: {
@@ -845,7 +857,11 @@ static void on_sigsys(int sig, void* info, void* uc) {
     case NR_faccessat:
     case NR_faccessat2:
       if (FAILED(x = AT1(a[0], a[1], 1, p1))) { r = x; break; }
+#if defined(__aarch64__)
+      r = S4(NR_faccessat, AT_FDCWD, p1, a[2], 0);
+#else
       r = S4(nr, AT_FDCWD, p1, a[2], nr == NR_faccessat2 ? a[3] : 0);
+#endif
       break;
     case NR_readlinkat: {
       const char* path = (const char*)a[1];
@@ -888,15 +904,14 @@ static void on_sigsys(int sig, void* info, void* uc) {
       if (FAILED(x = AT1(a[0], a[1], 0, p1))) { r = x; break; }
       r = S3(NR_mkdirat, AT_FDCWD, p1, a[2]);
       break;
-    case NR_mknodat:
+    case NR_mknodat: {
       if (FAILED(x = AT1(a[0], a[1], 0, p1))) { r = x; break; }
-      r = S4(NR_mknodat, AT_FDCWD, p1, a[2], a[3]);
-      if (r == -EPERM || r == -EACCES) {
-        i64 fd = S4(NR_openat, AT_FDCWD, p1, O_CREAT | O_WRONLY | O_CLOEXEC, 0666);
-        if (fd >= 0) S1(NR_close, fd);
-        r = 0;
-      }
+      // Android app seccomp blocks mknodat; create a placeholder node via openat.
+      i64 fd = S4(NR_openat, AT_FDCWD, p1, O_CREAT | O_WRONLY | O_CLOEXEC, 0666);
+      if (fd >= 0) S1(NR_close, fd);
+      r = 0;
       break;
+    }
     case NR_unlinkat:
       if (FAILED(x = AT1(a[0], a[1], 0, p1))) { r = x; break; }
       r = S3(NR_unlinkat, AT_FDCWD, p1, a[2]);
@@ -914,17 +929,18 @@ static void on_sigsys(int sig, void* info, void* uc) {
     case NR_renameat2:
       if (FAILED(x = AT1(a[0], a[1], 0, p1))) { r = x; break; }
       if (FAILED(x = AT1(a[2], a[3], 0, p2))) { r = x; break; }
-      r = nr == NR_renameat ? S4(NR_renameat, AT_FDCWD, p1, AT_FDCWD, p2) : S5(NR_renameat2, AT_FDCWD, p1, AT_FDCWD, p2, a[4]);
+      r = (nr == NR_renameat || a[4] == 0)
+              ? S4(NR_renameat, AT_FDCWD, p1, AT_FDCWD, p2)
+              : S5(NR_renameat2, AT_FDCWD, p1, AT_FDCWD, p2, a[4]);
       break;
     case NR_fchmodat:
       if (FAILED(x = AT1(a[0], a[1], 1, p1))) { r = x; break; }
       r = S3(NR_fchmodat, AT_FDCWD, p1, a[2]);
-      if (r == -EPERM) r = 0;
+      if (r == -EPERM || r == -EACCES) r = 0;
       break;
     case NR_fchownat:
-      if (FAILED(x = AT1(a[0], a[1], !(a[4] & AT_SYMLINK_NOFOLLOW), p1))) { r = x; break; }
-      r = x == 1 ? S5(NR_fchownat, a[0], a[1], a[2], a[3], a[4]) : S5(NR_fchownat, AT_FDCWD, p1, a[2], a[3], a[4]);
-      if (r == -EPERM) r = 0;  // init chowns files to system/graphics/etc.
+    case NR_fchown:
+      r = 0;  // never call host chown (blocked by Android app seccomp)
       break;
     case NR_utimensat:
       if (!a[1]) { r = S4(NR_utimensat, a[0], 0, a[2], a[3]); break; }
@@ -942,17 +958,15 @@ static void on_sigsys(int sig, void* info, void* uc) {
       if (FAILED(x = AT1(AT_FDCWD, a[0], 1, p1))) { r = x; break; }
       r = S1(NR_chdir, p1);
       break;
-    case NR_chroot: case NR_mount: case NR_umount2:
+    case NR_chroot: case NR_mount: case NR_umount2: case NR_pivot_root:
     case NR_setuid: case NR_setgid: case NR_setresuid: case NR_setresgid:
     case NR_setreuid: case NR_setregid: case NR_setfsuid: case NR_setfsgid:
     case NR_setgroups: case NR_capset: case NR_sethostname: case NR_setdomainname:
-      r = 0;  // emulated privileged ops for Android init & services
-      break;
-    case NR_setpriority:
-    case NR_ioprio_set:
-    case NR_sched_setscheduler:
-      r = S3(nr, a[0], a[1], a[2]);
-      if (r == -EPERM || r == -EACCES) r = 0;
+    case NR_setpriority: case NR_ioprio_set: case NR_sched_setscheduler:
+    case NR_syslog: case NR_unshare: case NR_swapon: case NR_swapoff:
+    case NR_init_module: case NR_finit_module: case NR_delete_module: case NR_acct:
+    case NR_reboot:
+      r = 0;  // emulated privileged ops (also avoids Android app seccomp kills)
       break;
     case NR_getcwd: {
       char h[PATH_MAX], g[PATH_MAX];
@@ -973,14 +987,13 @@ static void on_sigsys(int sig, void* info, void* uc) {
       if (FAILED(x = AT1(AT_FDCWD, a[1], 1, p1))) { r = x; break; }
       r = S3(nr, a[0], p1, a[2]);
       break;
-    case NR_getxattr: case NR_lgetxattr: case NR_setxattr: case NR_lsetxattr:
-    case NR_listxattr: case NR_llistxattr: case NR_removexattr:
-      if (FAILED(x = AT1(AT_FDCWD, a[0], nr != NR_lgetxattr && nr != NR_lsetxattr && nr != NR_llistxattr, p1))) { r = x; break; }
-      r = S5(nr, p1, a[1], a[2], a[3], a[4]);
-      if ((nr == NR_setxattr || nr == NR_lsetxattr || nr == NR_removexattr) &&
-          (r == -EPERM || r == -EOPNOTSUPP)) {
-        r = 0;  // ignore SELinux restorecon failures in rootless container
-      }
+    case NR_setxattr: case NR_lsetxattr: case NR_fsetxattr:
+    case NR_removexattr: case NR_fremovexattr:
+      r = 0;  // ignore SELinux restorecon xattr writes without calling host kernel
+      break;
+    case NR_getxattr: case NR_lgetxattr: case NR_fgetxattr:
+    case NR_listxattr: case NR_llistxattr: case NR_flistxattr:
+      r = -ENODATA;  // Android app seccomp blocks xattr syscalls
       break;
     case NR_connect:
     case NR_bind: {
@@ -1002,11 +1015,20 @@ static void on_sigsys(int sig, void* info, void* uc) {
       }
       break;
     }
-    case NR_close_range:
+    case NR_close_range: {
       r = 0;
+#if defined(__aarch64__)
+      u64 first = (u64)a[0], last = (u32)a[1];
+      if (last > 1024) last = 1024;
+      for (u64 fd = first; fd <= last; ++fd) {
+        if (fd != ROOT_FD) S1(NR_close, (i64)fd);
+      }
+#else
       if ((u64)a[0] < ROOT_FD) r = S3(NR_close_range, a[0], ROOT_FD - 1, a[2]);
       if (r == 0 && (u32)a[1] > ROOT_FD) r = S3(NR_close_range, ROOT_FD + 1, a[1], a[2]);
+#endif
       break;
+    }
 #if defined(__x86_64__)
     case NR_dup2:
 #endif
@@ -1066,16 +1088,13 @@ static void on_sigsys(int sig, void* info, void* uc) {
         case NR_rmdir: r = S3(NR_unlinkat, AT_FDCWD, p1, AT_REMOVEDIR); break;
         case NR_unlink: r = S3(NR_unlinkat, AT_FDCWD, p1, 0); break;
         case NR_chmod: r = S3(NR_fchmodat, AT_FDCWD, p1, a[1]); if (r == -EPERM) r = 0; break;
-        case NR_chown: r = S5(NR_fchownat, AT_FDCWD, p1, a[1], a[2], 0); if (r == -EPERM) r = 0; break;
-        case NR_lchown: r = S5(NR_fchownat, AT_FDCWD, p1, a[1], a[2], AT_SYMLINK_NOFOLLOW); if (r == -EPERM) r = 0; break;
-        case NR_mknod:
-          r = S4(NR_mknodat, AT_FDCWD, p1, a[1], a[2]);
-          if (r == -EPERM || r == -EACCES) {
-            i64 fd = S4(NR_openat, AT_FDCWD, p1, O_CREAT | O_WRONLY | O_CLOEXEC, 0666);
-            if (fd >= 0) S1(NR_close, fd);
-            r = 0;
-          }
+        case NR_chown: case NR_lchown: r = 0; break;
+        case NR_mknod: {
+          i64 fd = S4(NR_openat, AT_FDCWD, p1, O_CREAT | O_WRONLY | O_CLOEXEC, 0666);
+          if (fd >= 0) S1(NR_close, fd);
+          r = 0;
           break;
+        }
         default: r = S2(NR_utime, p1, a[1]); break;
       }
       break;
@@ -1089,6 +1108,12 @@ static void on_sigsys(int sig, void* info, void* uc) {
       r = nr == NR_rename ? S4(NR_renameat, AT_FDCWD, p1, AT_FDCWD, p2) : S5(NR_linkat, AT_FDCWD, p1, AT_FDCWD, p2, 0);
       break;
 #endif
+    default:
+      puts2("[olddog-box] unhandled sigsys nr=");
+      putnum(nr);
+      puts2("\n");
+      r = -ENOSYS;
+      break;
   }
   *uc_ret(uc) = r;
 }
@@ -1110,13 +1135,15 @@ enum {
 
 static const int kTrapped[] = {
     NR_openat, NR_newfstatat, NR_statx, NR_faccessat, NR_faccessat2, NR_readlinkat, NR_mkdirat, NR_mknodat,
-    NR_unlinkat, NR_symlinkat, NR_linkat, NR_renameat, NR_renameat2, NR_fchmodat, NR_fchownat, NR_utimensat,
-    NR_execve, NR_execveat, NR_chdir, NR_chroot, NR_mount, NR_umount2, NR_getcwd, NR_statfs, NR_truncate,
-    NR_inotify_add_watch, NR_getxattr, NR_lgetxattr, NR_setxattr, NR_lsetxattr, NR_listxattr, NR_llistxattr,
-    NR_removexattr, NR_connect, NR_bind, NR_rt_sigaction, NR_rt_sigprocmask, NR_openat2,
+    NR_unlinkat, NR_symlinkat, NR_linkat, NR_renameat, NR_renameat2, NR_fchmodat, NR_fchownat, NR_fchown,
+    NR_utimensat, NR_execve, NR_execveat, NR_chdir, NR_chroot, NR_mount, NR_umount2, NR_pivot_root,
+    NR_getcwd, NR_statfs, NR_truncate, NR_inotify_add_watch, NR_getxattr, NR_lgetxattr, NR_fgetxattr,
+    NR_setxattr, NR_lsetxattr, NR_fsetxattr, NR_listxattr, NR_llistxattr, NR_flistxattr, NR_removexattr,
+    NR_fremovexattr, NR_connect, NR_bind, NR_rt_sigaction, NR_rt_sigprocmask, NR_openat2,
     NR_setuid, NR_setgid, NR_setresuid, NR_setresgid, NR_setreuid, NR_setregid, NR_setfsuid, NR_setfsgid,
     NR_setgroups, NR_capset, NR_sethostname, NR_setdomainname, NR_setpriority, NR_ioprio_set,
-    NR_sched_setscheduler,
+    NR_sched_setscheduler, NR_syslog, NR_unshare, NR_swapon, NR_swapoff, NR_init_module, NR_finit_module,
+    NR_delete_module, NR_acct, NR_reboot,
 #if defined(__x86_64__)
     NR_open, NR_stat, NR_lstat, NR_access, NR_readlink, NR_mkdir, NR_rmdir, NR_unlink, NR_chmod, NR_chown,
     NR_lchown, NR_mknod, NR_utime, NR_rename, NR_link, NR_symlink,

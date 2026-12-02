@@ -152,6 +152,7 @@ private fun BootScreen(
     val logs by runner.logs.collectAsStateWithLifecycle()
     val status by runner.status.collectAsStateWithLifecycle()
     val services by runner.services.collectAsStateWithLifecycle()
+    val compositorActive by displayBridge.compositorActive.collectAsStateWithLifecycle()
     var showConsole by remember { mutableStateOf(false) }
 
     Box(
@@ -181,9 +182,9 @@ private fun BootScreen(
             },
         )
 
-        // Centered Material 3 Expressive boot status card (collapsible via Console toggle)
+        // Centered Material 3 Expressive boot status card (auto-hides when SurfaceFlinger draws)
         AnimatedVisibility(
-            visible = !showConsole,
+            visible = !showConsole && !compositorActive,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier

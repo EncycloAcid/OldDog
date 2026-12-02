@@ -14,6 +14,9 @@ import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Renders the container's shared-memory double-buffered RGBA8888 framebuffer
@@ -22,6 +25,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class DisplayBridge(private val rootfsDir: File) {
     private val running = AtomicBoolean(false)
     private var thread: Thread? = null
+
+    private val _compositorActive = MutableStateFlow(false)
+    val compositorActive: StateFlow<Boolean> = _compositorActive.asStateFlow()
 
     @Volatile var fbWidth: Int = 540
         private set
@@ -71,6 +77,10 @@ class DisplayBridge(private val rootfsDir: File) {
                 val stride = mapped.getInt(16)
                 val activeBuf = mapped.getInt(28)
                 val seq = mapped.getLong(32)
+                val compActive = mapped.getInt(64) != 0
+                if (compActive && !_compositorActive.value) {
+                    _compositorActive.value = true
+                }
 
                 if (w <= 0 || h <= 0 || stride < w * 4) {
                     Thread.sleep(20)

@@ -114,4 +114,17 @@ class Ext4AndSparseTest {
             imgFile.delete()
         }
     }
+
+    @Test
+    fun apexManifestPbNameParsingAndApexFilenameCanonicalization() {
+        // Protobuf: field 2 (version=1, varint) followed by field 1 (name="com.android.runtime", string)
+        val nameBytes = "com.android.runtime".toByteArray(Charsets.UTF_8)
+        val pb = ByteArrayOutputStream().apply {
+            write(0x10); write(0x01) // field 2, varint 1
+            write(0x0a); write(nameBytes.size); write(nameBytes) // field 1, string
+        }.toByteArray()
+        assertEquals("com.android.runtime", RomUnpacker.parseApexManifestPbName(pb))
+        assertEquals("com.android.art", RomUnpacker.canonicalApexNameFromFilename("com.android.art.release.apex"))
+        assertEquals("com.android.runtime", RomUnpacker.canonicalApexNameFromFilename("com.android.runtime_compressed.capex"))
+    }
 }

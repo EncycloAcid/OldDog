@@ -89,7 +89,9 @@ class RomStore(private val context: Context) {
         val target = rootfsDir(rom)
         if (!isUnpacked(rom)) {
             RomUnpacker.unpack(file(rom), target, onProgress)
-            unpackedMarker(rom).writeText("1")
+            unpackedMarker(rom).writeText("v2")
+        } else {
+            RomUnpacker.ensureApexes(target, onProgress)
         }
         return target
     }

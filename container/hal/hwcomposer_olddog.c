@@ -157,6 +157,7 @@ static int od_hwc_set(hwc_composer_device_1_t* dev, u64 numDisplays,
   hdr->dirty_w = w;
   hdr->dirty_h = h;
   hdr->vsync_ns = monotonic_ns();
+  hdr->compositor_active = 1;
   hdr->frame_seq++;
   return 0;
 }

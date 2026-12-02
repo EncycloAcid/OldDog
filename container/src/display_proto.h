@@ -31,6 +31,7 @@ struct od_fb_header {
   u32 dirty_w;
   u32 dirty_h;
   u64 vsync_ns;
+  volatile u32 compositor_active;  // 0 = boot splash, 1 = SurfaceFlinger / HWC active
 };
 
 #define OD_FB_HEADER_SIZE 4096u
