@@ -187,6 +187,7 @@ static i64 spawn_binderd(const char* binderd_bin, const char* rel_sock) {
 
   i64 pid = sys_fork();
   if (pid == 0) {
+    S5(NR_prctl, 1, SIGKILL, 0, 0, 0);  // PR_SET_PDEATHSIG
     S1(NR_close, pipefd[0]);
     char fdstr[16];
     int k = 0, v = pipefd[1];
@@ -211,6 +212,7 @@ static i64 spawn_binderd(const char* binderd_bin, const char* rel_sock) {
 static i64 spawn_display(const char* display_bin, const char* w, const char* h, const char* dpi) {
   i64 pid = sys_fork();
   if (pid == 0) {
+    S5(NR_prctl, 1, SIGKILL, 0, 0, 0);  // PR_SET_PDEATHSIG
     char* argv[12];
     int k = 0;
     argv[k++] = (char*)display_bin;
@@ -230,6 +232,7 @@ static i64 spawn_display(const char* display_bin, const char* w, const char* h, 
 static i64 spawn_in_box(const char* box_bin, char** guest_argv, char** envp) {
   i64 pid = sys_fork();
   if (pid == 0) {
+    S5(NR_prctl, 1, SIGKILL, 0, 0, 0);  // PR_SET_PDEATHSIG
     char* argv[128];
     int k = 0;
     argv[k++] = (char*)box_bin;
@@ -243,7 +246,82 @@ static i64 spawn_in_box(const char* box_bin, char** guest_argv, char** envp) {
   return pid;
 }
 
-static void prepare_rootfs(void) {
+static void write_guest_file(const char* rel, const void* data, u64 len) {
+  char p[PATH_MAX];
+  join_root(p, rel);
+  i64 fd = S4(NR_openat, AT_FDCWD, p, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd >= 0) {
+    if (len > 0) S3(NR_write, fd, data, len);
+    S1(NR_close, fd);
+  }
+}
+
+static int guest_exists(const char* rel) {
+  char p[PATH_MAX];
+  u8 st[256];
+  join_root(p, rel);
+  return S4(NR_newfstatat, AT_FDCWD, p, st, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+static void clean_dir(const char* rel) {
+  char dp[PATH_MAX];
+  join_root(dp, rel);
+  i64 dfd = S3(NR_openat, AT_FDCWD, dp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) return;
+  u8 buf[4096];
+  for (;;) {
+    i64 n = S3(NR_getdents64, dfd, buf, sizeof buf);
+    if (n <= 0) break;
+    i64 off = 0;
+    while (off < n) {
+      u16 reclen = *(u16*)(buf + off + 16);
+      const char* name = (const char*)(buf + off + 19);
+      if (name[0] != '.' || (name[1] != 0 && !(name[1] == '.' && name[2] == 0))) {
+        S3(NR_unlinkat, dfd, name, 0);
+      }
+      if (reclen == 0) break;
+      off += reclen;
+    }
+  }
+  S1(NR_close, dfd);
+}
+
+// Auto-detects the highest <NN>.0.cil mapping version under /system/etc/selinux/mapping.
+static void detect_sepolicy_vers(char* out) {
+  int best = 29;
+  char dp[PATH_MAX];
+  join_root(dp, "/system/etc/selinux/mapping");
+  i64 dfd = S3(NR_openat, AT_FDCWD, dp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd >= 0) {
+    u8 buf[4096];
+    for (;;) {
+      i64 n = S3(NR_getdents64, dfd, buf, sizeof buf);
+      if (n <= 0) break;
+      i64 off = 0;
+      while (off < n) {
+        u16 reclen = *(u16*)(buf + off + 16);
+        const char* name = (const char*)(buf + off + 19);
+        if (name[0] >= '1' && name[0] <= '9') {
+          int v = 0;
+          const char* s = name;
+          while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); ++s; }
+          if (seq(s, ".0.cil") && v > best && v < 99) best = v;
+        }
+        if (reclen == 0) break;
+        off += reclen;
+      }
+    }
+    S1(NR_close, dfd);
+  }
+  out[0] = (char)('0' + (best / 10));
+  out[1] = (char)('0' + (best % 10));
+  out[2] = '.';
+  out[3] = '0';
+  out[4] = '\n';
+  out[5] = 0;
+}
+
+static void prepare_rootfs(const char* disp_dpi, int use_android_init) {
   ensure_dir("/dev");
   ensure_dir("/dev/socket");
   ensure_dir("/dev/__properties__");
@@ -257,22 +335,125 @@ static void prepare_rootfs(void) {
   ensure_dir("/data/app");
   ensure_dir("/data/data");
   ensure_dir("/data/dalvik-cache");
+  ensure_dir("/data/dalvik-cache/arm64");
+  ensure_dir("/data/dalvik-cache/x86_64");
   ensure_dir("/cache");
   ensure_dir("/mnt");
   ensure_dir("/tmp");
+  ensure_dir("/proc");
+  ensure_dir("/proc/self");
+  ensure_dir("/proc/self/attr");
+  ensure_dir("/proc/sys");
+  ensure_dir("/proc/sys/vm");
+  ensure_dir("/proc/sys/kernel");
+  ensure_dir("/proc/sys/net");
+  ensure_dir("/proc/sys/net/ipv4");
+  ensure_dir("/sys");
+  ensure_dir("/sys/fs");
+  ensure_dir("/sys/fs/selinux");
+  ensure_dir("/sys/fs/selinux/empty_dir");
+  ensure_dir("/vendor");
+  ensure_dir("/vendor/etc");
+  ensure_dir("/vendor/etc/selinux");
 
-  // Create /dev/kmsg placeholder inside rootfs so init can write kernel logs.
-  char kmsg[PATH_MAX];
-  join_root(kmsg, "/dev/kmsg");
-  i64 fd = S4(NR_openat, AT_FDCWD, kmsg, O_CREAT | O_WRONLY | O_CLOEXEC, 0666);
-  if (fd >= 0) S1(NR_close, fd);
+  // Virtual permissive SELinux filesystem inside rootfs.
+  write_guest_file("/sys/fs/selinux/enforce", "0\n", 2);
+  write_guest_file("/sys/fs/selinux/deny_unknown", "0\n", 2);
+  write_guest_file("/sys/fs/selinux/policyvers", "30\n", 3);
+  write_guest_file("/sys/fs/selinux/one", "1\n", 2);
+  write_guest_file("/sys/fs/selinux/context", "", 0);
+
+  // SELinux /proc/self/attr/* files (box.c redirects all /proc/*/attr/* here).
+  const char* selinux_ctx = "u:r:init:s0";
+  write_guest_file("/proc/self/attr/current", selinux_ctx, slen(selinux_ctx) + 1);
+  write_guest_file("/proc/self/attr/exec", "", 0);
+  write_guest_file("/proc/self/attr/fscreate", "", 0);
+  write_guest_file("/proc/self/attr/sockcreate", "", 0);
+  write_guest_file("/proc/self/attr/keycreate", "", 0);
+
+  // Virtual sysctl knobs required by Android init (SetMmapRndBits, SetKptrRestrict, early-init).
+  write_guest_file("/proc/sys/vm/mmap_rnd_bits", "32\n", 3);
+  write_guest_file("/proc/sys/vm/mmap_rnd_compat_bits", "16\n", 3);
+  const char* ksysctls[] = {
+      "/proc/sys/kernel/kptr_restrict",
+      "/proc/sys/kernel/dmesg_restrict",
+      "/proc/sys/kernel/sysrq",
+      "/proc/sys/kernel/perf_event_paranoid",
+      "/proc/sys/kernel/sched_child_runs_first",
+      "/proc/sys/kernel/panic_on_oops",
+      "/proc/sys/kernel/hung_task_timeout_secs",
+      "/proc/sys/kernel/core_pattern",
+      NULL,
+  };
+  for (int i = 0; ksysctls[i]; ++i) write_guest_file(ksysctls[i], "0\n", 2);
+
+  // Signal ueventd coldboot completion so init never stalls for 60s.
+  write_guest_file("/dev/.coldboot_done", "", 0);
+
+  // Provide GSI vendor SELinux version & default.prop overlay if missing.
+  if (!guest_exists("/vendor/etc/selinux/plat_sepolicy_vers.txt")) {
+    char vers[8];
+    detect_sepolicy_vers(vers);
+    write_guest_file("/vendor/etc/selinux/plat_sepolicy_vers.txt", vers, slen(vers));
+  }
+  // Ensure a clean 64-bit init.zygote64.rc exists so 64-bit-only phones never crash-loop on zygote_secondary.
+  if (!guest_exists("/init.zygote64.rc") && !guest_exists("/system/etc/init/hw/init.zygote64.rc")) {
+    static const char kZygote64Rc[] =
+        "service zygote /system/bin/app_process64 -Xzygote /system/bin --zygote --start-system-server --socket-name=zygote\n"
+        "    class main\n"
+        "    priority -20\n"
+        "    user root\n"
+        "    group root readproc reserved_disk\n"
+        "    socket zygote stream 660 root system\n"
+        "    socket usap_pool_primary stream 660 root system\n"
+        "    writepid /dev/cpuset/foreground/tasks\n";
+    if (guest_exists("/system/etc/init/hw/init.zygote64_32.rc")) {
+      write_guest_file("/system/etc/init/hw/init.zygote64.rc", kZygote64Rc, sizeof(kZygote64Rc) - 1);
+    } else {
+      write_guest_file("/init.zygote64.rc", kZygote64Rc, sizeof(kZygote64Rc) - 1);
+    }
+  }
+  char vprop[512];
+  u64 vp = 0;
+  const char* lines[] = {
+      "ro.zygote=zygote64\n",
+      "ro.hardware=olddog\n",
+      "ro.hardware.egl=olddog\n",
+      "ro.hardware.gralloc=olddog\n",
+      "ro.hardware.hwcomposer=olddog\n",
+      "ro.crypto.state=unsupported\n",
+      "ro.olddog.container=1\n",
+      "sys.use_memfd=true\n",
+      "ro.sf.lcd_density=", disp_dpi ? disp_dpi : "320", "\n",
+      NULL,
+  };
+  for (int i = 0; lines[i]; ++i) {
+    u64 l = slen(lines[i]);
+    if (vp + l < sizeof vprop) { mcpy(vprop + vp, lines[i], l); vp += l; }
+  }
+  write_guest_file("/vendor/default.prop", vprop, vp);
+
+  if (use_android_init) {
+    // Clear previous boot's property areas so real Android init creates all SELinux property tries cleanly.
+    clean_dir("/dev/__properties__");
+    char ps[PATH_MAX];
+    join_root(ps, "/dev/socket/property_service");
+    S3(NR_unlinkat, AT_FDCWD, ps, 0);
+  }
+
+  // Create fresh /dev/kmsg inside rootfs so Android init's logs can be tailed to the console.
+  write_guest_file("/dev/kmsg", "", 0);
 }
 
-static int guest_exists(const char* rel) {
-  char p[PATH_MAX];
-  u8 st[256];
-  join_root(p, rel);
-  return S4(NR_newfstatat, AT_FDCWD, p, st, AT_SYMLINK_NOFOLLOW) == 0;
+static void handle_selinux_req(i32 cfd, const char* reply, u64 reply_len) {
+  char req[512];
+  struct pollfd p = { cfd, POLLIN, 0 };
+  struct timespec ts = { 0, 20000000 };  // 20ms max wait for guest write()
+  if (S5(NR_ppoll, &p, 1, &ts, 0, 8) > 0 && (p.revents & POLLIN)) {
+    (void)S3(NR_read, cfd, req, sizeof req);
+  }
+  (void)S3(NR_write, cfd, reply, reply_len);
+  S1(NR_close, cfd);
 }
 
 __attribute__((used, noreturn)) void init_main(u64* sp) {
@@ -318,24 +499,41 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
     S1(NR_exit_group, 2);
   }
 
+  // Detect whether real Android /system/bin/init will own properties & services.
+  const char* init_path = NULL;
+  if (box_bin && !exec_argv) {
+    if (guest_exists("/system/bin/init")) init_path = "/system/bin/init";
+    else if (guest_exists("/init")) init_path = "/init";
+  }
+  const int use_android_init = (init_path != NULL);
+
   log_msg("preparing container rootfs", g_root);
-  prepare_rootfs();
+  prepare_rootfs(disp_dpi, use_android_init);
 
-  if (init_properties() < 0) {
-    log_msg("property area init failed", NULL);
-    S1(NR_exit_group, 1);
-  }
-  if (disp_dpi) prop_area_set(g_prop_area, "ro.sf.lcd_density", disp_dpi);
-  log_msg("property area ready", "/dev/__properties__/u:object_r:default_prop:s0");
+  i64 prop_lfd = -1;
+  if (!use_android_init) {
+    if (init_properties() < 0) {
+      log_msg("property area init failed", NULL);
+      S1(NR_exit_group, 1);
+    }
+    if (disp_dpi) prop_area_set(g_prop_area, "ro.sf.lcd_density", disp_dpi);
+    log_msg("property area ready", "/dev/__properties__/u:object_r:default_prop:s0");
 
-  char prop_sock[PATH_MAX];
-  join_root(prop_sock, "/dev/socket/property_service");
-  i64 prop_lfd = unix_listen(prop_sock, SOCK_STREAM);
-  if (prop_lfd < 0) {
-    log_msg("failed to listen on property_service", prop_sock);
-    S1(NR_exit_group, 1);
+    char prop_sock[PATH_MAX];
+    join_root(prop_sock, "/dev/socket/property_service");
+    prop_lfd = unix_listen(prop_sock, SOCK_STREAM);
+    if (prop_lfd < 0) {
+      log_msg("failed to listen on property_service", prop_sock);
+      S1(NR_exit_group, 1);
+    }
+    log_msg("property service listening", "/dev/socket/property_service");
   }
-  log_msg("property service listening", "/dev/socket/property_service");
+
+  char secreate_sock[PATH_MAX], seaccess_sock[PATH_MAX];
+  join_root(secreate_sock, "/dev/socket/olddog_secreate");
+  join_root(seaccess_sock, "/dev/socket/olddog_seaccess");
+  i64 secreate_lfd = unix_listen(secreate_sock, SOCK_STREAM);
+  i64 seaccess_lfd = unix_listen(seaccess_sock, SOCK_STREAM);
 
   struct { i64 pid; const char* name; } children[32];
   int nchildren = 0;
@@ -356,7 +554,7 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
     log_msg("display/input bridge started", NULL);
   }
 
-  // Standard Android guest environment.
+  // Standard Android guest environment (including INIT_* vars expected by Android init second_stage).
   char* guest_env[] = {
       "PATH=/system/bin:/system/xbin:/vendor/bin",
       "ANDROID_ROOT=/system",
@@ -365,6 +563,10 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
       "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
       "ANDROID_BOOTLOGO=1",
       "LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:/apex/com.android.runtime/lib64",
+      "INIT_STARTED_AT=1000",
+      "INIT_SELINUX_TOOK=0",
+      "INIT_FORCE_DEBUGGABLE=1",
+      "INIT_AVB_VERSION=1.1",
       NULL,
   };
   (void)envp;
@@ -373,7 +575,16 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
   if (box_bin && exec_argv) {
     log_msg("launching guest command", exec_argv[0]);
     main_pid = spawn_in_box(box_bin, exec_argv, guest_env);
+  } else if (box_bin && use_android_init) {
+    char* init_argv[] = { (char*)init_path, "second_stage", NULL };
+    log_msg("starting Android init", init_path);
+    i64 ipid = spawn_in_box(box_bin, init_argv, guest_env);
+    if (ipid > 0 && nchildren < 32) {
+      children[nchildren].pid = ipid;
+      children[nchildren++].name = init_path;
+    }
   } else if (box_bin) {
+    log_msg("no /system/bin/init in rootfs; starting core services", NULL);
     const char* core_services[] = {
         "/system/bin/logd",
         "/system/bin/servicemanager",
@@ -393,34 +604,43 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
         log_msg("started", core_services[i]);
       }
     }
-    // Check /system/bin/init directly first (on system-as-root GSIs, /init is a symlink to /system/bin/init).
-    const char* init_path = NULL;
-    if (guest_exists("/system/bin/init")) init_path = "/system/bin/init";
-    else if (guest_exists("/init")) init_path = "/init";
-
-    if (init_path) {
-      char* init_argv[] = { (char*)init_path, "second_stage", NULL };
-      log_msg("starting Android init", init_path);
-      i64 ipid = spawn_in_box(box_bin, init_argv, guest_env);
-      if (ipid > 0 && nchildren < 32) {
-        children[nchildren].pid = ipid;
-        children[nchildren++].name = init_path;
-      }
-    } else {
-      log_msg("no /system/bin/init or /init in rootfs; running core services", NULL);
-    }
   }
 
-  prop_area_set(g_prop_area, "sys.boot_completed", "1");
+  if (g_prop_area) prop_area_set(g_prop_area, "sys.boot_completed", "1");
+
+  char kmsg_path[PATH_MAX];
+  join_root(kmsg_path, "/dev/kmsg");
+  i64 kmsg_rfd = S3(NR_openat, AT_FDCWD, kmsg_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 
   int exit_code = 0;
-  struct timespec timeout = { 0, 50000000 };  // 50ms poll tick for child reaping
+  struct timespec timeout = { 0, 50000000 };  // 50ms poll tick for child reaping & kmsg tail
   while (!g_stop) {
-    struct pollfd pfd = { (i32)prop_lfd, POLLIN, 0 };
-    i64 pr = S5(NR_ppoll, &pfd, 1, &timeout, 0, 8);
-    if (pr > 0 && (pfd.revents & POLLIN)) {
-      i64 cfd = S4(NR_accept4, prop_lfd, 0, 0, SOCK_CLOEXEC);
-      if (cfd >= 0) handle_prop_client((i32)cfd);
+    struct pollfd pfds[3];
+    int npfds = 0;
+    int idx_prop = -1, idx_sec = -1, idx_sea = -1;
+    if (prop_lfd >= 0) { idx_prop = npfds; pfds[npfds++] = (struct pollfd){ (i32)prop_lfd, POLLIN, 0 }; }
+    if (secreate_lfd >= 0) { idx_sec = npfds; pfds[npfds++] = (struct pollfd){ (i32)secreate_lfd, POLLIN, 0 }; }
+    if (seaccess_lfd >= 0) { idx_sea = npfds; pfds[npfds++] = (struct pollfd){ (i32)seaccess_lfd, POLLIN, 0 }; }
+
+    i64 pr = npfds > 0 ? S5(NR_ppoll, pfds, (u64)npfds, &timeout, 0, 8) : S2(NR_nanosleep, &timeout, 0);
+    if (pr > 0) {
+      if (idx_prop >= 0 && (pfds[idx_prop].revents & POLLIN)) {
+        i64 cfd = S4(NR_accept4, prop_lfd, 0, 0, SOCK_CLOEXEC);
+        if (cfd >= 0) handle_prop_client((i32)cfd);
+      }
+      if (idx_sec >= 0 && (pfds[idx_sec].revents & POLLIN)) {
+        i64 cfd = S4(NR_accept4, secreate_lfd, 0, 0, SOCK_CLOEXEC);
+        if (cfd >= 0) handle_selinux_req((i32)cfd, "u:r:su:s0", 10);
+      }
+      if (idx_sea >= 0 && (pfds[idx_sea].revents & POLLIN)) {
+        i64 cfd = S4(NR_accept4, seaccess_lfd, 0, 0, SOCK_CLOEXEC);
+        if (cfd >= 0) handle_selinux_req((i32)cfd, "ffffffff ffffffff ffffffff ffffffff 0 1", 40);
+      }
+    }
+    if (kmsg_rfd >= 0) {
+      char kbuf[1024];
+      i64 kn = S3(NR_read, kmsg_rfd, kbuf, sizeof kbuf);
+      if (kn > 0) S3(NR_write, 2, kbuf, (u64)kn);
     }
     int status = 0;
     i64 w;
@@ -449,7 +669,10 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
   for (int i = 0; i < nchildren; ++i) {
     if (children[i].pid > 0) S2(NR_kill, children[i].pid, SIGTERM);
   }
-  S1(NR_close, prop_lfd);
+  if (prop_lfd >= 0) S1(NR_close, prop_lfd);
+  if (secreate_lfd >= 0) S1(NR_close, secreate_lfd);
+  if (seaccess_lfd >= 0) S1(NR_close, seaccess_lfd);
+  if (kmsg_rfd >= 0) S1(NR_close, kmsg_rfd);
   S1(NR_exit_group, exit_code);
   __builtin_unreachable();
 }

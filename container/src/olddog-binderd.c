@@ -660,10 +660,20 @@ __attribute__((used, noreturn)) void binderd_main(u64* sp) {
       nfds++;
     }
 
-    i64 r = S5(NR_ppoll, pfds, nfds, 0, 0, 8);
+    struct timespec idle_ts = { 0, 15000000 };  // 15ms wakeup for multi-threaded Binder clients
+    i64 r = S5(NR_ppoll, pfds, nfds, &idle_ts, 0, 8);
     if (r < 0) {
       if (r == -EINTR) continue;
       break;
+    }
+    if (r == 0) {
+      for (int i = 0; i < MAX_CLIENTS; ++i) {
+        Client* c = &g_clients[i];
+        if (c->active && c->waiting_read && c->out_len == 0 && c->wait_write_consumed == 0) {
+          flush_client(c);
+        }
+      }
+      continue;
     }
     if (pfds[0].revents & POLLIN) accept_client((i32)lfd);
     for (int i = 1; i < nfds; ++i) {

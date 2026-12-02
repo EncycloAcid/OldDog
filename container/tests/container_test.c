@@ -119,9 +119,15 @@ static int test_init_syscalls(void) {
     return check_fail("setxattr selinux");
   if (mknod("/dev/olddog_test_chr", S_IFCHR | 0666, 0) != 0) return check_fail("mknod");
 
-  // /sys/fs/selinux must not exist in container (not passed through from host)
-  struct stat st;
-  if (stat("/sys/fs/selinux", &st) == 0) return check_fail("/sys/fs/selinux should be hidden");
+  // Virtual permissive /sys/fs/selinux must report enforce=0 (not host enforcing SELinux)
+  int efd = open("/sys/fs/selinux/enforce", O_RDONLY);
+  if (efd < 0) return check_fail("open /sys/fs/selinux/enforce");
+  char enf[8] = {0};
+  ssize_t en = read(efd, enf, sizeof(enf) - 1);
+  close(efd);
+  if (en < 1 || enf[0] != '0') return check_fail("/sys/fs/selinux/enforce should be 0");
+
+  if (getuid() != 0 || geteuid() != 0) return check_fail("emulated getuid/geteuid == 0");
 
   char rlink[64] = {0};
   ssize_t rl = readlink("/proc/self/root", rlink, sizeof(rlink) - 1);

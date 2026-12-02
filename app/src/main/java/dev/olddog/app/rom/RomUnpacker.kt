@@ -64,8 +64,10 @@ object RomUnpacker {
         rootfsDir: File,
         onProgress: (stage: String, done: Long, total: Long) -> Unit = { _, _, _ -> },
     ) = withContext(Dispatchers.IO) {
-        val runtimeLinker = File(rootfsDir, "apex/com.android.runtime/bin/linker64")
-        if (!runtimeLinker.exists()) {
+        val runtimeApexDir = File(rootfsDir, "apex/com.android.runtime")
+        val runtimeLinker = File(runtimeApexDir, "bin/linker64")
+        val isSymlink = runCatching { java.nio.file.Files.isSymbolicLink(runtimeApexDir.toPath()) }.getOrDefault(false)
+        if (!runtimeLinker.exists() || isSymlink) {
             onProgress("Unpacking APEX modules…", 0, 0)
             setupApexes(rootfsDir)
             createRuntimeDirs(rootfsDir)
@@ -120,12 +122,17 @@ object RomUnpacker {
                     pkg.isFile && lower.endsWith(".capex") -> unpackCapexZip(pkg, apexRoot)
                     pkg.isFile && lower.endsWith(".apex") -> unpackApexZip(pkg, apexRoot)
                     pkg.isDirectory -> {
+                        // Android's linker64 namespace checks realpath(/proc/self/fd/N) against
+                        // /apex/<name>/..., so flattened APEXes MUST be real directories (not symlinks
+                        // to /system/apex/...). Hardlink files to avoid duplicating disk space.
                         val name = readApexNameFromDir(pkg)
-                        val link = File(apexRoot, name)
-                        if (link.exists() || java.nio.file.Files.isSymbolicLink(link.toPath())) {
-                            link.deleteRecursively()
+                        val targetDir = File(apexRoot, name)
+                        if (java.nio.file.Files.isSymbolicLink(targetDir.toPath())) {
+                            targetDir.delete()
+                        } else if (targetDir.exists()) {
+                            targetDir.deleteRecursively()
                         }
-                        createSymlink("/$relSrc/${pkg.name}", link)
+                        materializeDirTree(pkg, targetDir)
                     }
                 }
             }
@@ -139,6 +146,31 @@ object RomUnpacker {
             runtimeLinker.parentFile?.mkdirs()
             bootstrapLinker.copyTo(runtimeLinker, overwrite = true)
             runtimeLinker.setExecutable(true, false)
+        }
+    }
+
+    private fun materializeDirTree(src: File, dst: File) {
+        dst.mkdirs()
+        src.listFiles()?.forEach { child ->
+            val out = File(dst, child.name)
+            val srcPath = child.toPath()
+            when {
+                java.nio.file.Files.isSymbolicLink(srcPath) -> {
+                    val target = java.nio.file.Files.readSymbolicLink(srcPath).toString()
+                    createSymlink(target, out)
+                }
+                child.isDirectory -> materializeDirTree(child, out)
+                child.isFile -> {
+                    val linked = runCatching {
+                        java.nio.file.Files.createLink(out.toPath(), srcPath)
+                        true
+                    }.getOrDefault(false)
+                    if (!linked) {
+                        child.copyTo(out, overwrite = true)
+                        if (child.canExecute()) out.setExecutable(true, false)
+                    }
+                }
+            }
         }
     }
 

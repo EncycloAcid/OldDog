@@ -10,9 +10,9 @@ BOX_FLAGS    = $(COMMON_FLAGS) -Wl,--image-base=0x3000000000
 HEADERS = src/sys.h src/binder_proto.h src/display_proto.h src/prop_area.h hal/aosp_hal.h
 
 HOST_BINS  = build/olddog-box build/olddog-binderd build/olddog-init build/olddog-display \
-             build/gralloc.olddog.so build/hwcomposer.olddog.so
+             build/gralloc.olddog.so build/hwcomposer.olddog.so build/libGLES_olddog.so
 ARM64_BINS = build/olddog-box-arm64 build/olddog-binderd-arm64 build/olddog-init-arm64 build/olddog-display-arm64 \
-             build/gralloc.olddog-arm64.so build/hwcomposer.olddog-arm64.so
+             build/gralloc.olddog-arm64.so build/hwcomposer.olddog-arm64.so build/libGLES_olddog-arm64.so
 JNI_DIR    = ../app/src/main/jniLibs/arm64-v8a
 
 all: $(HOST_BINS) $(ARM64_BINS)
@@ -65,6 +65,14 @@ build/hwcomposer.olddog-arm64.so: hal/hwcomposer_olddog.c $(HEADERS)
 	@mkdir -p build
 	$(CC) $(HAL_FLAGS) --target=aarch64-linux-gnu -o $@ $<
 
+build/libGLES_olddog.so: hal/gles_olddog.c $(HEADERS)
+	@mkdir -p build
+	$(CC) $(HAL_FLAGS) -o $@ $<
+
+build/libGLES_olddog-arm64.so: hal/gles_olddog.c $(HEADERS)
+	@mkdir -p build
+	$(CC) $(HAL_FLAGS) --target=aarch64-linux-gnu -o $@ $<
+
 install-android: $(ARM64_BINS)
 	@mkdir -p $(JNI_DIR)
 	cp build/olddog-box-arm64            $(JNI_DIR)/libolddog_box.so
@@ -73,6 +81,7 @@ install-android: $(ARM64_BINS)
 	cp build/olddog-display-arm64        $(JNI_DIR)/libolddog_display.so
 	cp build/gralloc.olddog-arm64.so     $(JNI_DIR)/libgralloc_olddog.so
 	cp build/hwcomposer.olddog-arm64.so  $(JNI_DIR)/libhwcomposer_olddog.so
+	cp build/libGLES_olddog-arm64.so     $(JNI_DIR)/libGLES_olddog.so
 
 test-unit: $(HOST_BINS)
 	gcc -O2 -static -Isrc -o build/container_test tests/container_test.c

@@ -108,7 +108,8 @@ class ContainerRunner(
 
     private fun updateServiceState(line: String) {
         when {
-            line.contains("property service listening") -> {
+            line.contains("property service listening") ||
+                line.contains("Created socket '/dev/socket/property_service'") -> {
                 _services.update { it.copy(properties = true) }
                 _status.value = "Properties ready"
             }
@@ -120,14 +121,21 @@ class ContainerRunner(
                 _services.update { it.copy(display = true) }
                 _status.value = "Display & Input ready"
             }
-            line.contains("started: /system/bin/servicemanager") -> {
+            line.contains("started: /system/bin/servicemanager") ||
+                line.contains("starting service 'servicemanager'") -> {
                 _services.update { it.copy(serviceManager = true) }
+                _status.value = "ServiceManager online"
             }
-            line.contains("started: /system/bin/surfaceflinger") -> {
+            line.contains("started: /system/bin/surfaceflinger") ||
+                line.contains("starting service 'surfaceflinger'") -> {
                 _services.update { it.copy(surfaceFlinger = true) }
                 _status.value = "Starting SurfaceFlinger…"
             }
-            line.contains("starting Android init") -> {
+            line.contains("starting service 'zygote'") -> {
+                _status.value = "Booting Android runtime (Zygote)…"
+            }
+            line.contains("starting Android init") ||
+                line.contains("init second stage started") -> {
                 _services.update { it.copy(androidInit = true) }
                 _status.value = "Android init running"
             }
@@ -147,14 +155,23 @@ class ContainerRunner(
             "libgralloc_olddog.so" to "gralloc.olddog.so",
             "libhwcomposer_olddog.so" to "hwcomposer.olddog.so",
         )
-        val targets = listOf(File(rootfsDir, "vendor/lib64/hw"), File(rootfsDir, "system/lib64/hw"))
+        val hwTargets = listOf(File(rootfsDir, "vendor/lib64/hw"), File(rootfsDir, "system/lib64/hw"))
         for ((srcName, dstName) in hals) {
             val src = File(libDir, srcName)
             if (!src.exists()) continue
-            for (dir in targets) {
+            for (dir in hwTargets) {
                 dir.mkdirs()
-                val dst = File(dir, dstName)
-                runCatching { src.copyTo(dst, overwrite = true) }
+                runCatching { src.copyTo(File(dir, dstName), overwrite = true) }
+            }
+        }
+
+        // Install OldDog freestanding EGL/GLESv2 driver so SurfaceFlinger & ZygoteInit preloadOpenGL work.
+        val glesSrc = File(libDir, "libGLES_olddog.so")
+        if (glesSrc.exists()) {
+            val eglTargets = listOf(File(rootfsDir, "system/lib64/egl"), File(rootfsDir, "vendor/lib64/egl"))
+            for (dir in eglTargets) {
+                dir.mkdirs()
+                runCatching { glesSrc.copyTo(File(dir, "libGLES_olddog.so"), overwrite = true) }
             }
         }
     }
