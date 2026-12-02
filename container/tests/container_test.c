@@ -407,10 +407,22 @@ static int test_binder_ipc(void) {
   if (!WIFEXITED(st_svc) || WEXITSTATUS(st_svc) != 0) return check_fail("echo service exit");
   if (!WIFEXITED(st_sm) || WEXITSTATUS(st_sm) != 0) return check_fail("servicemanager exit");
 
-  if (binder_wr(fd, NULL, 0, rbuf, sizeof rbuf, &rgot) != 0) return check_fail("wait BR_DEAD_BINDER");
-  memcpy(&cmd, rbuf, 4);
   u64 dead_cookie = 0;
-  memcpy(&dead_cookie, rbuf + 4, 8);
+  int got_dead = 0;
+  // BR_DEAD_BINDER may already have been coalesced into rbuf right after BR_REPLY.
+  size_t off_after_reply = 4 + sizeof tr;
+  if (rgot >= off_after_reply + 12) {
+    memcpy(&cmd, rbuf + off_after_reply, 4);
+    if (cmd == BR_DEAD_BINDER) {
+      memcpy(&dead_cookie, rbuf + off_after_reply + 4, 8);
+      got_dead = 1;
+    }
+  }
+  if (!got_dead) {
+    if (binder_wr(fd, NULL, 0, rbuf, sizeof rbuf, &rgot) != 0) return check_fail("wait BR_DEAD_BINDER");
+    memcpy(&cmd, rbuf, 4);
+    memcpy(&dead_cookie, rbuf + 4, 8);
+  }
   if (cmd != BR_DEAD_BINDER || dead_cookie != 0xdeadbeef1234ull) return check_fail("BR_DEAD_BINDER mismatch");
 
   munmap(map, OD_BINDER_SHM_SIZE);

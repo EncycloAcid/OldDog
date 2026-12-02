@@ -352,6 +352,7 @@ static void prepare_rootfs(const char* disp_dpi, int use_android_init) {
   ensure_dir("/sys/fs");
   ensure_dir("/sys/fs/selinux");
   ensure_dir("/sys/fs/selinux/empty_dir");
+  ensure_dir("/sys/fs/selinux/perms_dir");
   ensure_dir("/vendor");
   ensure_dir("/vendor/etc");
   ensure_dir("/vendor/etc/selinux");
@@ -362,6 +363,26 @@ static void prepare_rootfs(const char* disp_dpi, int use_android_init) {
   write_guest_file("/sys/fs/selinux/policyvers", "30\n", 3);
   write_guest_file("/sys/fs/selinux/one", "1\n", 2);
   write_guest_file("/sys/fs/selinux/context", "", 0);
+  {
+    static const char* const kPerms[] = {
+        "set", "add", "find", "list", "call", "transfer", "impersonate",
+        "set_context_mgr", "read", "write", "open", "getattr", "setattr",
+        "execute", "search", "create", "unlink", "connectto", "sendto",
+        "recvfrom", "setcurrent", "dyntransition", NULL,
+    };
+    for (int i = 0; kPerms[i]; ++i) {
+      char rel[128] = "/sys/fs/selinux/perms_dir/";
+      u64 rl = slen(rel);
+      u64 pl = slen(kPerms[i]);
+      mcpy(rel + rl, kPerms[i], pl + 1);
+      char num[8];
+      int v = i + 1, k = 0;
+      if (v >= 10) num[k++] = (char)('0' + (v / 10));
+      num[k++] = (char)('0' + (v % 10));
+      num[k++] = '\n';
+      write_guest_file(rel, num, (u64)k);
+    }
+  }
 
   // SELinux /proc/self/attr/* files (box.c redirects all /proc/*/attr/* here).
   const char* selinux_ctx = "u:r:init:s0";
@@ -389,6 +410,10 @@ static void prepare_rootfs(const char* disp_dpi, int use_android_init) {
 
   // Signal ueventd coldboot completion so init never stalls for 60s.
   write_guest_file("/dev/.coldboot_done", "", 0);
+  // Create binder device placeholders so access("/dev/hwbinder", F_OK) succeeds in libhidlbase.
+  write_guest_file("/dev/binder", "", 0);
+  write_guest_file("/dev/hwbinder", "", 0);
+  write_guest_file("/dev/vndbinder", "", 0);
 
   // Provide GSI vendor SELinux version & default.prop overlay if missing.
   if (!guest_exists("/vendor/etc/selinux/plat_sepolicy_vers.txt")) {
@@ -638,9 +663,13 @@ __attribute__((used, noreturn)) void init_main(u64* sp) {
       }
     }
     if (kmsg_rfd >= 0) {
-      char kbuf[1024];
-      i64 kn = S3(NR_read, kmsg_rfd, kbuf, sizeof kbuf);
-      if (kn > 0) S3(NR_write, 2, kbuf, (u64)kn);
+      char kbuf[4096];
+      for (int it = 0; it < 8; ++it) {
+        i64 kn = S3(NR_read, kmsg_rfd, kbuf, sizeof kbuf);
+        if (kn <= 0) break;
+        S3(NR_write, 2, kbuf, (u64)kn);
+        if ((u64)kn < sizeof kbuf) break;
+      }
     }
     int status = 0;
     i64 w;

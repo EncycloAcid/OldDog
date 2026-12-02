@@ -91,29 +91,47 @@ static u64 g_guest_sigsys[4];       // the guest's own SIGSYS disposition (struc
 
 // ---- user-space binder client state ------------------------------------------
 
-#define MAX_BINDER_FDS 16
+#define MAX_BINDER_FDS     16
+#define MAX_BINDER_WAITERS 16
+
+typedef struct {
+  int active;
+  volatile int done;
+  u32 tid;
+  struct od_binder_resp resp;
+  u8* rx_dst;
+  u64 rx_cap;
+  u64 rx_got;
+  i32 in_fds[OD_BINDER_MAX_FDS];
+  int in_nfds;
+  i64 io_err;
+} BinderWaiter;
+
 typedef struct {
   int active;
   i32 fd;           // socket fd returned to guest as /dev/binder
   i32 shm_fd;       // memfd from olddog-binderd
   u64 mmap_base;    // guest's virtual address of the binder mmap region
   u64 mmap_size;
-  volatile u32 lock;
+  volatile u32 tx_lock;
+  volatile u32 rx_lock;
+  volatile u32 rx_wait_seq;
+  BinderWaiter* waiters[MAX_BINDER_WAITERS];
 } BinderFd;
 
 static BinderFd g_binder_fds[MAX_BINDER_FDS];
 static u8 g_binder_tx_buf[OD_BINDER_MAX_MSG];
-static u8 g_binder_rx_buf[65536];
+static u8 g_binder_rx_scratch[65536];
 
-static void binder_lock(BinderFd* bf) {
-  while (__sync_val_compare_and_swap(&bf->lock, 0, 1) != 0) {
-    S4(NR_futex, &bf->lock, FUTEX_WAIT, 1, 0);
+static void spin_lock(volatile u32* lk) {
+  while (__sync_val_compare_and_swap(lk, 0, 1) != 0) {
+    S4(NR_futex, lk, FUTEX_WAIT, 1, 0);
   }
 }
 
-static void binder_unlock(BinderFd* bf) {
-  __sync_lock_release(&bf->lock);
-  S3(NR_futex, &bf->lock, FUTEX_WAKE, 1);
+static void spin_unlock(volatile u32* lk) {
+  __sync_lock_release(lk);
+  S3(NR_futex, lk, FUTEX_WAKE, 1);
 }
 
 static BinderFd* binder_find(i32 fd) {
@@ -166,13 +184,151 @@ static i64 binder_open(const char* guest_path) {
     S1(NR_close, sfd);
     return -EMFILE;
   }
+  mset(slot, 0, sizeof *slot);
   slot->active = 1;
   slot->fd = (i32)sfd;
   slot->shm_fd = shm_fd;
   slot->mmap_base = 0;
   slot->mmap_size = hello.shm_size;
-  slot->lock = 0;
   return sfd;
+}
+
+static i64 binder_recv_resp(i32 fd, struct od_binder_resp* resp,
+                            i32* in_fds, int max_fds, int* in_nfds) {
+  for (;;) {
+    int nf = 0;
+    i64 rn = recv_with_fds(fd, resp, sizeof *resp, in_fds, max_fds, &nf);
+    if (rn != (i64)sizeof *resp) {
+      for (int i = 0; i < nf; ++i) S1(NR_close, in_fds[i]);
+      if (in_nfds) *in_nfds = 0;
+      return rn;
+    }
+    if (resp->status == (i32)OD_BINDER_WAKE_MAGIC) {
+      for (int i = 0; i < nf; ++i) S1(NR_close, in_fds[i]);
+      continue;
+    }
+    if (in_nfds) *in_nfds = nf;
+    return rn;
+  }
+}
+
+static int binder_register_waiter(BinderFd* bf, BinderWaiter* w) {
+  for (int i = 0; i < MAX_BINDER_WAITERS; ++i) {
+    if (!bf->waiters[i]) {
+      bf->waiters[i] = w;
+      return i;
+    }
+  }
+  return -1;
+}
+
+static void binder_unregister_waiter(BinderFd* bf, int idx) {
+  if (idx >= 0 && idx < MAX_BINDER_WAITERS) {
+    spin_lock(&bf->tx_lock);
+    bf->waiters[idx] = NULL;
+    spin_unlock(&bf->tx_lock);
+  }
+}
+
+// Called with bf->rx_lock held: reads one complete response from bf->fd and delivers it
+// to the waiting thread matching resp.tid (or all waiters on fatal socket error).
+static void binder_rx_pump_one(BinderFd* bf) {
+  struct od_binder_resp resp;
+  i32 in_fds[OD_BINDER_MAX_FDS];
+  int in_nfds = 0;
+  i64 rn = binder_recv_resp(bf->fd, &resp, in_fds, OD_BINDER_MAX_FDS, &in_nfds);
+  if (rn != (i64)sizeof resp || resp.read_consumed > sizeof g_binder_rx_scratch) {
+    for (int i = 0; i < in_nfds; ++i) S1(NR_close, in_fds[i]);
+    // Wake all waiters with -EIO.
+    for (int i = 0; i < MAX_BINDER_WAITERS; ++i) {
+      BinderWaiter* w = bf->waiters[i];
+      if (w && !w->done) {
+        w->io_err = -EIO;
+        __sync_synchronize();
+        w->done = 1;
+      }
+    }
+    return;
+  }
+  if (resp.read_consumed > 0) {
+    if (read_all(bf->fd, g_binder_rx_scratch, resp.read_consumed) != (i64)resp.read_consumed) {
+      for (int i = 0; i < in_nfds; ++i) S1(NR_close, in_fds[i]);
+      for (int i = 0; i < MAX_BINDER_WAITERS; ++i) {
+        BinderWaiter* w = bf->waiters[i];
+        if (w && !w->done) {
+          w->io_err = -EIO;
+          __sync_synchronize();
+          w->done = 1;
+        }
+      }
+      return;
+    }
+  }
+
+  BinderWaiter* target = NULL;
+  BinderWaiter* fallback = NULL;
+  for (int i = 0; i < MAX_BINDER_WAITERS; ++i) {
+    BinderWaiter* w = bf->waiters[i];
+    if (!w || w->done) continue;
+    if (!fallback) fallback = w;
+    if (resp.tid != 0 && w->tid == resp.tid) { target = w; break; }
+  }
+  if (!target) target = fallback;
+  if (!target) {
+    for (int i = 0; i < in_nfds; ++i) S1(NR_close, in_fds[i]);
+    return;
+  }
+
+  target->resp = resp;
+  target->in_nfds = in_nfds;
+  for (int i = 0; i < in_nfds; ++i) target->in_fds[i] = in_fds[i];
+  if (resp.read_consumed > 0 && target->rx_dst && target->rx_cap > 0) {
+    u64 copy_n = resp.read_consumed < target->rx_cap ? resp.read_consumed : target->rx_cap;
+    mcpy(target->rx_dst, g_binder_rx_scratch, copy_n);
+    target->rx_got = copy_n;
+  } else {
+    target->rx_got = 0;
+  }
+  target->io_err = 0;
+  __sync_synchronize();
+  target->done = 1;
+}
+
+static void binder_wait_for_slot(BinderFd* bf, BinderWaiter* w) {
+  while (!w->done) {
+    u32 seq = bf->rx_wait_seq;
+    if (__sync_val_compare_and_swap(&bf->rx_lock, 0, 1) == 0) {
+      if (!w->done) binder_rx_pump_one(bf);
+      __sync_lock_release(&bf->rx_lock);
+      __sync_fetch_and_add(&bf->rx_wait_seq, 1);
+      S3(NR_futex, &bf->rx_wait_seq, FUTEX_WAKE, 1000);
+    } else {
+      if (!w->done) S4(NR_futex, &bf->rx_wait_seq, FUTEX_WAIT, seq, 0);
+    }
+  }
+}
+
+static i64 binder_simple_rpc(BinderFd* bf, struct od_binder_req* req) {
+  BinderWaiter w;
+  mset(&w, 0, sizeof w);
+  w.active = 1;
+  w.tid = req->tid;
+
+  spin_lock(&bf->tx_lock);
+  int widx = binder_register_waiter(bf, &w);
+  i64 wr = (widx >= 0) ? write_all(bf->fd, req, sizeof *req) : -EAGAIN;
+  spin_unlock(&bf->tx_lock);
+  if (widx < 0) return -EAGAIN;
+  if (wr != (i64)sizeof *req) {
+    binder_unregister_waiter(bf, widx);
+    return -EIO;
+  }
+
+  binder_wait_for_slot(bf, &w);
+  binder_unregister_waiter(bf, widx);
+  for (int i = 0; i < w.in_nfds; ++i) S1(NR_close, w.in_fds[i]);
+  if (w.io_err < 0) return w.io_err;
+  return w.resp.status;
 }
 
 static i64 binder_mmap(BinderFd* bf, u64 addr, u64 len, int prot, int flags, u64 off) {
@@ -188,19 +344,27 @@ static i64 binder_mmap(BinderFd* bf, u64 addr, u64 len, int prot, int flags, u64
   mset(&req, 0, sizeof req);
   req.op = OD_BOP_SET_MMAP_BASE;
   req.pid = (u32)S0(NR_getpid);
+  req.tid = (u32)S0(NR_gettid);
   req.uid = 0;  // emulated container root
   req.arg = bf->mmap_base;
-  binder_lock(bf);
-  i64 wr = write_all(bf->fd, &req, sizeof req);
-  struct od_binder_resp resp;
-  i64 rd = wr >= 0 ? read_all(bf->fd, &resp, sizeof resp) : -1;
-  binder_unlock(bf);
-  if (wr < 0 || rd != (i64)sizeof resp) return -EIO;
+  if (binder_simple_rpc(bf, &req) < 0) return -EIO;
   return base;
 }
 
 static i64 binder_write_read(BinderFd* bf, struct binder_write_read* bwr) {
   if (!bwr) return -EFAULT;
+  u32 tid = (u32)S0(NR_gettid);
+  u64 avail = bwr->read_size > bwr->read_consumed ? (bwr->read_size - bwr->read_consumed) : 0;
+
+  BinderWaiter w;
+  mset(&w, 0, sizeof w);
+  w.active = 1;
+  w.tid = tid;
+  w.rx_dst = avail > 0 ? ((u8*)bwr->read_buffer + bwr->read_consumed) : NULL;
+  w.rx_cap = avail;
+
+  spin_lock(&bf->tx_lock);
+
   u32 tx_len = 0;
   i32 out_fds[OD_BINDER_MAX_FDS];
   int out_nfds = 0;
@@ -213,7 +377,7 @@ static i64 binder_write_read(BinderFd* bf, struct binder_write_read* bwr) {
     u32 cmd;
     mcpy(&cmd, wbuf + wpos, 4);
     wpos += 4;
-    if (tx_len + 4 > OD_BINDER_MAX_MSG) return -ENOMEM;
+    if (tx_len + 4 > OD_BINDER_MAX_MSG) { spin_unlock(&bf->tx_lock); return -ENOMEM; }
     mcpy(g_binder_tx_buf + tx_len, &cmd, 4);
     tx_len += 4;
 
@@ -228,7 +392,10 @@ static i64 binder_write_read(BinderFd* bf, struct binder_write_read* bwr) {
         if (wpos + hdr_sz > wend) { wpos = wend; break; }
         struct binder_transaction_data tr;
         mcpy(&tr, wbuf + wpos, sizeof tr);
-        if (tx_len + hdr_sz + tr.data_size + tr.offsets_size > OD_BINDER_MAX_MSG) return -ENOMEM;
+        if (tx_len + hdr_sz + tr.data_size + tr.offsets_size > OD_BINDER_MAX_MSG) {
+          spin_unlock(&bf->tx_lock);
+          return -ENOMEM;
+        }
         mcpy(g_binder_tx_buf + tx_len, wbuf + wpos, hdr_sz);
         tx_len += hdr_sz;
         wpos += hdr_sz;
@@ -242,14 +409,39 @@ static i64 binder_write_read(BinderFd* bf, struct binder_write_read* bwr) {
         if (tr.offsets_size > 0) {
           mcpy(dst_offs, (const void*)tr.data.ptr.offsets, tr.offsets_size);
           tx_len += (u32)tr.offsets_size;
+          const u8* sg_ptrs[64];
+          u64 sg_lens[64];
+          mset(sg_ptrs, 0, sizeof sg_ptrs);
+          mset(sg_lens, 0, sizeof sg_lens);
           u64 noffs = tr.offsets_size / sizeof(u64);
           for (u64 i = 0; i < noffs; ++i) {
             u64 off;
             mcpy(&off, dst_offs + i * sizeof(u64), sizeof(u64));
-            if (off + sizeof(struct flat_binder_object) <= tr.data_size) {
+            if (off + sizeof(struct binder_object_header) > tr.data_size) continue;
+            struct binder_object_header* hdr = (struct binder_object_header*)(dst_data + off);
+            if (hdr->type == BINDER_TYPE_FD && off + sizeof(struct flat_binder_object) <= tr.data_size) {
               struct flat_binder_object* fp = (struct flat_binder_object*)(dst_data + off);
-              if (fp->hdr.type == BINDER_TYPE_FD && out_nfds < OD_BINDER_MAX_FDS) {
-                out_fds[out_nfds++] = (i32)fp->handle;
+              if (out_nfds < OD_BINDER_MAX_FDS) out_fds[out_nfds++] = (i32)fp->handle;
+            } else if (hdr->type == BINDER_TYPE_PTR && off + sizeof(struct binder_buffer_object) <= tr.data_size) {
+              struct binder_buffer_object* bo = (struct binder_buffer_object*)(dst_data + off);
+              u32 blen = (u32)bo->length;
+              u32 bal = (blen + 7u) & ~7u;
+              if (tx_len + bal > OD_BINDER_MAX_MSG) { spin_unlock(&bf->tx_lock); return -ENOMEM; }
+              if (blen > 0 && bo->buffer) mcpy(g_binder_tx_buf + tx_len, (const void*)bo->buffer, blen);
+              if (bal > blen) mset(g_binder_tx_buf + tx_len + blen, 0, bal - blen);
+              if (i < 64) {
+                sg_ptrs[i] = g_binder_tx_buf + tx_len;
+                sg_lens[i] = blen;
+              }
+              tx_len += bal;
+            } else if (hdr->type == BINDER_TYPE_FDA && off + sizeof(struct binder_fd_array_object) <= tr.data_size) {
+              struct binder_fd_array_object* fda = (struct binder_fd_array_object*)(dst_data + off);
+              if (fda->parent < i && fda->parent < 64 && sg_ptrs[fda->parent] &&
+                  fda->parent_offset + fda->num_fds * sizeof(u32) <= sg_lens[fda->parent]) {
+                const u32* fd_arr = (const u32*)(sg_ptrs[fda->parent] + fda->parent_offset);
+                for (u64 k = 0; k < fda->num_fds; ++k) {
+                  if (out_nfds < OD_BINDER_MAX_FDS) out_fds[out_nfds++] = (i32)fd_arr[k];
+                }
               }
             }
           }
@@ -300,53 +492,76 @@ static i64 binder_write_read(BinderFd* bf, struct binder_write_read* bwr) {
   mset(&req, 0, sizeof req);
   req.op = OD_BOP_WRITE_READ;
   req.pid = (u32)S0(NR_getpid);
+  req.tid = tid;
   req.uid = 0;  // emulated container root
   req.payload_len = tx_len;
-  req.read_size = bwr->read_size > bwr->read_consumed ? (bwr->read_size - bwr->read_consumed) : 0;
+  req.read_size = avail;
   req.arg = bwr->write_size;
 
-  if (send_with_fds(bf->fd, &req, sizeof req, out_fds, out_nfds) != (i64)sizeof req) return -EIO;
-  if (tx_len > 0 && write_all(bf->fd, g_binder_tx_buf, tx_len) != (i64)tx_len) return -EIO;
-
-  struct od_binder_resp resp;
-  i32 in_fds[OD_BINDER_MAX_FDS];
-  int in_nfds = 0;
-  i64 rn = recv_with_fds(bf->fd, &resp, sizeof resp, in_fds, OD_BINDER_MAX_FDS, &in_nfds);
-  if (rn != (i64)sizeof resp) {
-    for (int i = 0; i < in_nfds; ++i) S1(NR_close, in_fds[i]);
-    return -EIO;
-  }
-  if (resp.read_consumed > sizeof g_binder_rx_buf) {
-    for (int i = 0; i < in_nfds; ++i) S1(NR_close, in_fds[i]);
-    return -EIO;
-  }
-  if (resp.read_consumed > 0) {
-    if (read_all(bf->fd, g_binder_rx_buf, resp.read_consumed) != (i64)resp.read_consumed) {
-      for (int i = 0; i < in_nfds; ++i) S1(NR_close, in_fds[i]);
-      return -EIO;
+  int widx = binder_register_waiter(bf, &w);
+  i64 send_ok = -EAGAIN;
+  if (widx >= 0) {
+    if (send_with_fds(bf->fd, &req, sizeof req, out_fds, out_nfds) == (i64)sizeof req &&
+        (tx_len == 0 || write_all(bf->fd, g_binder_tx_buf, tx_len) == (i64)tx_len)) {
+      send_ok = 0;
+    } else {
+      send_ok = -EIO;
     }
-    // Patch BINDER_TYPE_FD handles in received transactions with our real SCM_RIGHTS fds.
-    if (in_nfds > 0) {
+  }
+  spin_unlock(&bf->tx_lock);
+
+  if (widx < 0) return -EAGAIN;
+  if (send_ok < 0) {
+    binder_unregister_waiter(bf, widx);
+    return send_ok;
+  }
+
+  binder_wait_for_slot(bf, &w);
+  binder_unregister_waiter(bf, widx);
+
+  if (w.io_err < 0) {
+    for (int i = 0; i < w.in_nfds; ++i) S1(NR_close, w.in_fds[i]);
+    return w.io_err;
+  }
+
+  if (w.rx_got > 0) {
+    // Patch BINDER_TYPE_FD and BINDER_TYPE_FDA handles in received transactions with real SCM_RIGHTS fds.
+    if (w.in_nfds > 0 && w.rx_dst) {
       u32 rpos = 0;
-      while (rpos + 4 <= resp.read_consumed) {
+      while (rpos + 4 <= w.rx_got) {
         u32 rcmd;
-        mcpy(&rcmd, g_binder_rx_buf + rpos, 4);
+        mcpy(&rcmd, w.rx_dst + rpos, 4);
         rpos += 4;
-        if ((rcmd == BR_TRANSACTION || rcmd == BR_REPLY) &&
-            rpos + sizeof(struct binder_transaction_data) <= resp.read_consumed) {
+        if ((rcmd == BR_TRANSACTION || rcmd == BR_REPLY || rcmd == BR_TRANSACTION_SEC_CTX)) {
+          u32 tsz = (rcmd == BR_TRANSACTION_SEC_CTX) ? (u32)sizeof(struct binder_transaction_data_secctx)
+                                                     : (u32)sizeof(struct binder_transaction_data);
+          if (rpos + tsz > w.rx_got) break;
           struct binder_transaction_data rtr;
-          mcpy(&rtr, g_binder_rx_buf + rpos, sizeof rtr);
-          rpos += (u32)sizeof rtr;
+          mcpy(&rtr, w.rx_dst + rpos, sizeof rtr);
+          rpos += tsz;
           if (rtr.offsets_size > 0 && rtr.data.ptr.buffer && rtr.data.ptr.offsets) {
             u8* dbuf = (u8*)rtr.data.ptr.buffer;
             u64* offs = (u64*)rtr.data.ptr.offsets;
             u64 noffs = rtr.offsets_size / sizeof(u64);
             for (u64 i = 0; i < noffs; ++i) {
               u64 off = offs[i];
-              if (off + sizeof(struct flat_binder_object) <= rtr.data_size) {
+              if (off + sizeof(struct binder_object_header) > rtr.data_size) continue;
+              struct binder_object_header* hdr = (struct binder_object_header*)(dbuf + off);
+              if (hdr->type == BINDER_TYPE_FD && off + sizeof(struct flat_binder_object) <= rtr.data_size) {
                 struct flat_binder_object* fp = (struct flat_binder_object*)(dbuf + off);
-                if (fp->hdr.type == BINDER_TYPE_FD && (int)fp->handle < in_nfds) {
-                  fp->handle = (u32)in_fds[fp->handle];
+                if ((int)fp->handle < w.in_nfds) fp->handle = (u32)w.in_fds[fp->handle];
+              } else if (hdr->type == BINDER_TYPE_FDA &&
+                         off + sizeof(struct binder_fd_array_object) <= rtr.data_size) {
+                struct binder_fd_array_object* fda = (struct binder_fd_array_object*)(dbuf + off);
+                if (fda->parent < i && offs[fda->parent] + sizeof(struct binder_buffer_object) <= rtr.data_size) {
+                  struct binder_buffer_object* pbo = (struct binder_buffer_object*)(dbuf + offs[fda->parent]);
+                  if (pbo->hdr.type == BINDER_TYPE_PTR && pbo->buffer &&
+                      fda->parent_offset + fda->num_fds * sizeof(u32) <= pbo->length) {
+                    u32* fd_arr = (u32*)((u8*)pbo->buffer + fda->parent_offset);
+                    for (u64 k = 0; k < fda->num_fds; ++k) {
+                      if ((int)fd_arr[k] < w.in_nfds) fd_arr[k] = (u32)w.in_fds[fd_arr[k]];
+                    }
+                  }
                 }
               }
             }
@@ -360,13 +575,12 @@ static i64 binder_write_read(BinderFd* bf, struct binder_write_read* bwr) {
         }
       }
     }
-    u64 avail = bwr->read_size - bwr->read_consumed;
-    u64 copy_n = resp.read_consumed < avail ? resp.read_consumed : avail;
-    mcpy((u8*)bwr->read_buffer + bwr->read_consumed, g_binder_rx_buf, copy_n);
-    bwr->read_consumed += copy_n;
+    bwr->read_consumed += w.rx_got;
+  } else {
+    for (int i = 0; i < w.in_nfds; ++i) S1(NR_close, w.in_fds[i]);
   }
-  bwr->write_consumed = resp.write_consumed;
-  return resp.status;
+  bwr->write_consumed = w.resp.write_consumed;
+  return w.resp.status;
 }
 
 static i64 binder_ioctl(BinderFd* bf, u64 cmd, u64 arg) {
@@ -386,23 +600,19 @@ static i64 binder_ioctl(BinderFd* bf, u64 cmd, u64 arg) {
       mset(&req, 0, sizeof req);
       if ((u32)cmd == BINDER_SET_MAX_THREADS) req.op = OD_BOP_SET_MAX_THREADS;
       else if ((u32)cmd == BINDER_THREAD_EXIT) req.op = OD_BOP_THREAD_EXIT;
-      else req.op = OD_BOP_SET_CONTEXT_MGR;
+      else {
+        req.op = OD_BOP_SET_CONTEXT_MGR;
+        if ((u32)cmd == BINDER_SET_CONTEXT_MGR_EXT && arg) {
+          req.arg = ((const struct flat_binder_object*)arg)->flags;
+        }
+      }
       req.pid = (u32)S0(NR_getpid);
+      req.tid = (u32)S0(NR_gettid);
       req.uid = 0;  // emulated container root
-      binder_lock(bf);
-      i64 wr = write_all(bf->fd, &req, sizeof req);
-      struct od_binder_resp resp;
-      i64 rd = wr >= 0 ? read_all(bf->fd, &resp, sizeof resp) : -1;
-      binder_unlock(bf);
-      if (wr < 0 || rd != (i64)sizeof resp) return -EIO;
-      return resp.status;
+      return binder_simple_rpc(bf, &req);
     }
-    case BINDER_WRITE_READ: {
-      binder_lock(bf);
-      i64 ret = binder_write_read(bf, (struct binder_write_read*)arg);
-      binder_unlock(bf);
-      return ret;
-    }
+    case BINDER_WRITE_READ:
+      return binder_write_read(bf, (struct binder_write_read*)arg);
     default:
       return -EINVAL;
   }
@@ -920,8 +1130,25 @@ static i64 selinux_virtual_open(const char* path, i64 flags) {
     return sfd;
   }
   if (sprefix(sub, "class/")) {
+    // Check for "class/<classname>/perms" or "class/<classname>/perms/<permname>".
+    const char* p = sub + 6;
+    while (*p && *p != '/') ++p;
     char one[PATH_MAX];
     const char* s = (flags & O_DIRECTORY) ? "/sys/fs/selinux/empty_dir" : "/sys/fs/selinux/one";
+    if (seq(p, "/perms") || seq(p, "/perms/")) {
+      s = "/sys/fs/selinux/perms_dir";
+    } else if (sprefix(p, "/perms/") && p[7] != 0 && !sprefix(p + 7, "..")) {
+      const char* perm = p + 7;
+      const char* pfx = "/sys/fs/selinux/perms_dir/";
+      u64 pl = slen(pfx), nl = slen(perm);
+      if (g_root_len + pl + nl + 1 < PATH_MAX) {
+        mcpy(one, g_root, g_root_len);
+        mcpy(one + g_root_len, pfx, pl);
+        mcpy(one + g_root_len + pl, perm, nl + 1);
+        i64 pfd = S4(NR_openat, AT_FDCWD, one, O_RDONLY | (flags & O_CLOEXEC), 0);
+        if (pfd >= 0) return pfd;
+      }
+    }
     u64 sl = slen(s);
     if (g_root_len + sl + 1 >= PATH_MAX) return -ENAMETOOLONG;
     mcpy(one, g_root, g_root_len);
@@ -1252,12 +1479,39 @@ static void on_sigsys(int sig, void* info, void* uc) {
         if (n > 107) n = 107;
         mcpy(name, (const char*)a[1] + 2, n);
         if (FAILED(x = AT1(AT_FDCWD, name, 1, p1))) { r = x; break; }
-        u8 sa[2 + PATH_MAX];
+        u8 sa[2 + 108];
         sa[0] = AF_UNIX; sa[1] = 0;
         u64 l = slen(p1);
-        if (l >= 108) { r = -ENAMETOOLONG; break; }
-        mcpy(sa + 2, p1, l + 1);
+        i64 tmp_dfd = -1;
+        if (l >= 108) {
+          // Shorten via /proc/self/fd/<dfd>/<basename> so long app data dirs never hit sun_path[108].
+          u64 slash = l;
+          while (slash > 0 && p1[slash - 1] != '/') --slash;
+          if (slash == 0 || l - slash >= 80) { r = -ENAMETOOLONG; break; }
+          char dirp[PATH_MAX];
+          mcpy(dirp, p1, slash);
+          dirp[slash] = 0;
+          tmp_dfd = S3(NR_openat, AT_FDCWD, dirp, O_PATH | O_DIRECTORY | O_CLOEXEC);
+          if (tmp_dfd < 0) { r = tmp_dfd; break; }
+          char shortp[108];
+          const char* pfx = "/proc/self/fd/";
+          u64 k = slen(pfx);
+          mcpy(shortp, pfx, k);
+          char digits[24];
+          int d = 0;
+          u64 v = (u64)tmp_dfd;
+          do { digits[d++] = (char)('0' + v % 10); v /= 10; } while (v);
+          while (d) shortp[k++] = digits[--d];
+          shortp[k++] = '/';
+          u64 bl = l - slash;
+          mcpy(shortp + k, p1 + slash, bl + 1);
+          l = k + bl;
+          mcpy(sa + 2, shortp, l + 1);
+        } else {
+          mcpy(sa + 2, p1, l + 1);
+        }
         r = S3(nr, a[0], sa, 2 + l + 1);
+        if (tmp_dfd >= 0) S1(NR_close, tmp_dfd);
       } else {
         r = S3(nr, a[0], a[1], a[2]);
       }

@@ -126,13 +126,22 @@ class ContainerRunner(
                 _services.update { it.copy(serviceManager = true) }
                 _status.value = "ServiceManager online"
             }
-            line.contains("started: /system/bin/surfaceflinger") ||
-                line.contains("starting service 'surfaceflinger'") -> {
-                _services.update { it.copy(surfaceFlinger = true) }
-                _status.value = "Starting SurfaceFlinger…"
+            line.contains("starting service 'vold'") -> {
+                _status.value = "Starting storage & APEX services…"
+            }
+            line.contains("starting service 'netd'") -> {
+                _status.value = "Starting networking & runtime…"
             }
             line.contains("starting service 'zygote'") -> {
                 _status.value = "Booting Android runtime (Zygote)…"
+            }
+            line.contains("started: /system/bin/surfaceflinger") ||
+                line.contains("starting service 'surfaceflinger'") -> {
+                _services.update { it.copy(surfaceFlinger = true) }
+                _status.value = "Starting SurfaceFlinger & SystemServer…"
+            }
+            line.contains("starting service 'bootanim'") -> {
+                _status.value = "Starting Android UI…"
             }
             line.contains("starting Android init") ||
                 line.contains("init second stage started") -> {

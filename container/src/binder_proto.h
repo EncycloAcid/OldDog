@@ -39,6 +39,11 @@ enum {
   TF_ACCEPT_FDS  = 0x10,
 };
 
+enum {
+  FLAT_BINDER_FLAG_TXN_SECURITY_CTX = 0x1000,
+  BINDER_BUFFER_FLAG_HAS_PARENT     = 0x01,
+};
+
 struct binder_object_header {
   u32 type;
 };
@@ -61,6 +66,23 @@ struct binder_fd_object {
     u32 fd;
   };
   u64 cookie;
+};
+
+struct binder_buffer_object {
+  struct binder_object_header hdr;
+  u32 flags;
+  u64 buffer;
+  u64 length;
+  u64 parent;
+  u64 parent_offset;
+};
+
+struct binder_fd_array_object {
+  struct binder_object_header hdr;
+  u32 pad;
+  u64 num_fds;
+  u64 parent;
+  u64 parent_offset;
 };
 
 struct binder_write_read {
@@ -95,6 +117,11 @@ struct binder_transaction_data {
     } ptr;
     u8 buf[8];
   } data;
+};
+
+struct binder_transaction_data_secctx {
+  struct binder_transaction_data transaction_data;
+  u64 secctx;
 };
 
 struct binder_transaction_data_sg {
@@ -149,6 +176,7 @@ enum {
 enum {
   BR_ERROR                         = OD_IOR('r', 0, sizeof(i32)),
   BR_OK                            = OD_IO('r', 1),
+  BR_TRANSACTION_SEC_CTX           = OD_IOR('r', 2, sizeof(struct binder_transaction_data_secctx)),
   BR_TRANSACTION                   = OD_IOR('r', 2, sizeof(struct binder_transaction_data)),
   BR_REPLY                         = OD_IOR('r', 3, sizeof(struct binder_transaction_data)),
   BR_DEAD_REPLY                    = OD_IO('r', 5),
@@ -186,12 +214,15 @@ struct od_binder_hello {
 };
 
 #define OD_BINDER_HELLO_MAGIC 0x4F444244u
+#define OD_BINDER_WAKE_MAGIC  0x57414B45u
 
 struct od_binder_req {
   u32 op;
   u32 pid;
   u32 uid;
+  u32 tid;
   u32 payload_len;   // serialized write commands + inline transaction data/offsets
+  u32 _pad;
   u64 read_size;     // max bytes client wants in read_buffer
   u64 arg;           // mmap_base, max_threads, etc.
 };
@@ -201,6 +232,8 @@ struct od_binder_resp {
   u32 write_consumed;
   u32 read_consumed; // bytes of BR_* commands following this header
   u32 nfds;          // number of fds sent via SCM_RIGHTS with this response
+  u32 tid;           // target thread id matching od_binder_req.tid
+  u32 _pad;
 };
 
 // Serialized format inside OD_BOP_WRITE_READ payload:
