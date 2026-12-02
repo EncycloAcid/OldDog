@@ -27,8 +27,9 @@ object EngineRoadmap {
         ),
         PlannedEngine(
             id = "container",
-            displayName = "Container (rootless Android 7.1 guest, 64-bit host)",
-            guestSdk = 25,
+            displayName = "Rootless Android container (Binder, properties, HALs, display/input)",
+            guestSdk = 29,
+            status = EngineStatus.EXPERIMENTAL,
         ),
         PlannedEngine(
             id = "full-vm",

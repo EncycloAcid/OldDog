@@ -15,6 +15,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -45,8 +46,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.olddog.app.RomBootActivity
 import dev.olddog.app.rom.RomEntry
 import dev.olddog.app.rom.RomState
 import dev.olddog.app.rom.formatBytes
@@ -100,11 +103,11 @@ fun RomScreen(vm: RomViewModel) {
                     shape = MaterialTheme.shapes.extraLarge,
                 ) {
                     Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Download now, boot soon", style = MaterialTheme.typography.titleMedium)
+                        Text("Rootless Android container", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "OldDog will run these generic system images in a container, so your own " +
-                                "system is never touched. Downloads are checked against their published " +
-                                "checksums. Booting them arrives with the container engine, which is in development.",
+                            "OldDog runs generic system images in an unprivileged container on your phone " +
+                                "with user-space Binder, system properties, and bridged display/input, so " +
+                                "your own system is never touched. Download a ROM and tap Boot to unpack and run it.",
                             style = MaterialTheme.typography.bodyMedium,
                         )
                         Text("${formatBytes(s.bytesFree)} free for ROMs", style = MaterialTheme.typography.labelMedium)
@@ -134,6 +137,7 @@ private fun SectionTitle(text: String) =
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun RomCard(rom: RomEntry, state: RomState, vm: RomViewModel, onRemove: (() -> Unit)?) {
+    val context = LocalContext.current
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -184,8 +188,27 @@ private fun RomCard(rom: RomEntry, state: RomState, vm: RomViewModel, onRemove: 
                     )
                     Text("Checking SHA-256…", style = MaterialTheme.typography.bodySmall)
                 }
-                RomState.Ready -> StatusRow(Icons.Filled.CheckCircle, "Downloaded and verified", ok = true) { vm.delete(rom) }
-                RomState.ReadyUnverified -> StatusRow(Icons.Filled.Warning, "Downloaded (no checksum to verify against)", ok = false) { vm.delete(rom) }
+                is RomState.Unpacking -> {
+                    if (state.total > 0) {
+                        LinearWavyProgressIndicator(
+                            progress = { state.done.toFloat() / state.total },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    Text(state.stage, style = MaterialTheme.typography.bodySmall)
+                }
+                RomState.Ready -> StatusRow(
+                    Icons.Filled.CheckCircle, "Downloaded and verified", ok = true,
+                    onBoot = { vm.boot(rom) { rootfs -> context.startActivity(RomBootActivity.intent(context, rom.name, rootfs)) } },
+                    onDelete = { vm.delete(rom) },
+                )
+                RomState.ReadyUnverified -> StatusRow(
+                    Icons.Filled.Warning, "Downloaded (unverified)", ok = false,
+                    onBoot = { vm.boot(rom) { rootfs -> context.startActivity(RomBootActivity.intent(context, rom.name, rootfs)) } },
+                    onDelete = { vm.delete(rom) },
+                )
                 is RomState.Failed -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(state.reason, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                     FilledTonalButton(onClick = { vm.download(rom) }) { Text("Try again") }
@@ -196,15 +219,30 @@ private fun RomCard(rom: RomEntry, state: RomState, vm: RomViewModel, onRemove: 
 }
 
 @Composable
-private fun StatusRow(icon: androidx.compose.ui.graphics.vector.ImageVector, text: String, ok: Boolean, onDelete: () -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(
-            icon, contentDescription = null, modifier = Modifier.size(20.dp),
-            tint = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
-        )
-        Spacer(Modifier.size(8.dp))
-        Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-        TextButton(onClick = onDelete) { Text("Delete") }
+private fun StatusRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    text: String,
+    ok: Boolean,
+    onBoot: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                icon, contentDescription = null, modifier = Modifier.size(20.dp),
+                tint = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
+            )
+            Spacer(Modifier.size(8.dp))
+            Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = onBoot) {
+                Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.size(6.dp))
+                Text("Boot")
+            }
+            TextButton(onClick = onDelete) { Text("Delete") }
+        }
     }
 }
 

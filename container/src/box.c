@@ -12,6 +12,11 @@
 //    (/system/bin/linker64 -> /apex/...) stay inside, then makes the call.
 //    The handler's own calls carry a magic value in the otherwise-unused
 //    sixth argument register, which the filter lets through.
+//  * Privileged init syscalls (setuid, setgid, setgroups, capset, chown,
+//    selinux xattrs, mknod) are emulated so Android's init and services run
+//    without root.
+//  * /dev/binder, /dev/hwbinder, and /dev/vndbinder are transparently bridged
+//    to olddog-binderd over Unix domain sockets + shared memory (memfd).
 //  * The guest's program and its dynamic linker (Android's linker64) are
 //    loaded by us, not the kernel (the kernel would look for /system on the
 //    host). Guest execve re-runs olddog-box on the new program.
@@ -24,40 +29,12 @@
 // guest programs (non-PIE ones load at 0x400000), and still inside the
 // 39-bit address space many Android kernels give processes.
 
-typedef unsigned long u64;
-typedef long i64;
-typedef unsigned int u32;
-typedef int i32;
-typedef unsigned short u16;
-typedef unsigned char u8;
-#define NULL ((void*)0)
+#include "sys.h"
+#include "binder_proto.h"
 
-// ---- architecture ---------------------------------------------------------------
+// ---- architecture ucontext helpers -------------------------------------------
 
 #if defined(__x86_64__)
-#define AUDIT_ARCH_SELF 0xc000003eu
-enum {
-  NR_read = 0, NR_write = 1, NR_open = 2, NR_close = 3, NR_stat = 4, NR_lstat = 6, NR_mmap = 9,
-  NR_mprotect = 10, NR_munmap = 11, NR_rt_sigaction = 13, NR_rt_sigprocmask = 14, NR_rt_sigreturn = 15,
-  NR_pread64 = 17, NR_access = 21, NR_connect = 42, NR_bind = 49, NR_execve = 59, NR_exit = 60,
-  NR_truncate = 76, NR_getcwd = 79, NR_chdir = 80, NR_rename = 82, NR_mkdir = 83, NR_rmdir = 84,
-  NR_link = 86, NR_unlink = 87, NR_symlink = 88, NR_readlink = 89, NR_chmod = 90, NR_chown = 92,
-  NR_lchown = 94, NR_utime = 132, NR_mknod = 133, NR_statfs = 137, NR_prctl = 157, NR_chroot = 161,
-  NR_mount = 165, NR_umount2 = 166, NR_setxattr = 188, NR_lsetxattr = 189, NR_getxattr = 191,
-  NR_lgetxattr = 192, NR_listxattr = 194, NR_llistxattr = 195, NR_removexattr = 197,
-  NR_inotify_add_watch = 254, NR_openat = 257, NR_mkdirat = 258, NR_mknodat = 259, NR_fchownat = 260,
-  NR_newfstatat = 262, NR_unlinkat = 263, NR_renameat = 264, NR_linkat = 265, NR_symlinkat = 266,
-  NR_readlinkat = 267, NR_fchmodat = 268, NR_faccessat = 269, NR_utimensat = 280, NR_renameat2 = 316,
-  NR_seccomp = 317, NR_getrandom = 318, NR_execveat = 322, NR_statx = 332, NR_faccessat2 = 439,
-  NR_exit_group = 231, NR_fcntl = 72, NR_openat2 = 437, NR_dup2 = 33, NR_dup3 = 292, NR_close_range = 436,
-};
-static inline i64 raw6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
-  register i64 r10 __asm__("r10") = d, r8 __asm__("r8") = e, r9 __asm__("r9") = f;
-  i64 ret;
-  __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
-                   : "rcx", "r11", "memory");
-  return ret;
-}
 // ucontext_t: uc_flags, uc_link, uc_stack (24 bytes), then mcontext gregs[]
 #define UC_GREGS(uc) ((i64*)((u8*)(uc) + 40))
 enum { G_R8 = 0, G_R9 = 1, G_R10 = 2, G_RDI = 8, G_RSI = 9, G_RDX = 12, G_RAX = 13 };
@@ -76,25 +53,6 @@ __attribute__((noreturn)) static void jump_to(u64 entry, u64 sp) {
 }
 
 #elif defined(__aarch64__)
-#define AUDIT_ARCH_SELF 0xc00000b7u
-enum {
-  NR_setxattr = 5, NR_lsetxattr = 6, NR_getxattr = 8, NR_lgetxattr = 9, NR_listxattr = 11,
-  NR_llistxattr = 12, NR_removexattr = 14, NR_getcwd = 17, NR_inotify_add_watch = 27, NR_mknodat = 33,
-  NR_mkdirat = 34, NR_unlinkat = 35, NR_symlinkat = 36, NR_linkat = 37, NR_renameat = 38, NR_umount2 = 39,
-  NR_mount = 40, NR_statfs = 43, NR_truncate = 45, NR_faccessat = 48, NR_chdir = 49, NR_chroot = 51,
-  NR_fchmodat = 53, NR_fchownat = 54, NR_openat = 56, NR_close = 57, NR_read = 63, NR_write = 64,
-  NR_pread64 = 67, NR_readlinkat = 78, NR_newfstatat = 79, NR_utimensat = 88, NR_exit = 93,
-  NR_exit_group = 94, NR_rt_sigaction = 134, NR_rt_sigprocmask = 135, NR_rt_sigreturn = 139,
-  NR_prctl = 167, NR_bind = 200, NR_connect = 203, NR_munmap = 215, NR_execve = 221, NR_mmap = 222,
-  NR_mprotect = 226, NR_renameat2 = 276, NR_seccomp = 277, NR_getrandom = 278, NR_execveat = 281,
-  NR_statx = 291, NR_faccessat2 = 439, NR_fcntl = 25, NR_openat2 = 437, NR_dup3 = 24, NR_close_range = 436,
-};
-static inline i64 raw6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
-  register i64 x8 __asm__("x8") = n, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c,
-                                  x3 __asm__("x3") = d, x4 __asm__("x4") = e, x5 __asm__("x5") = f;
-  __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
-  return x0;
-}
 // ucontext_t: uc_flags, uc_link, uc_stack (24), uc_sigmask (128), pad to 16,
 // then struct sigcontext { fault_address; regs[31]; sp; pc; pstate; ... }
 #define UC_REGS(uc) ((i64*)((u8*)(uc) + 176 + 8))
@@ -105,68 +63,24 @@ __attribute__((noreturn)) static void jump_to(u64 entry, u64 sp) {
   __asm__ volatile("mov sp, %0\n mov x0, xzr\n br %1\n" : : "r"(sp), "r"(entry) : "memory");
   __builtin_unreachable();
 }
-#else
-#error "olddog-box supports x86_64 (development) and aarch64 (phones)"
 #endif
-
-// Every syscall the box makes on the guest's behalf carries this in the sixth
-// argument register; the seccomp filter lets such calls through.
-#define MAGIC 0x01d0d06b0c5ull
-static inline i64 sys(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e) { return raw6(n, a, b, c, d, e, (i64)MAGIC); }
-// mmap uses all six argument registers (the sixth is the file offset) and
-// isn't trapped, so it goes straight to the kernel.
-static inline i64 xmmap(u64 addr, u64 len, int prot, int flags, i64 fd, u64 off) {
-  return raw6(NR_mmap, (i64)addr, (i64)len, prot, flags, fd, (i64)off);
-}
-#define S0(n) sys(n, 0, 0, 0, 0, 0)
-#define S1(n, a) sys(n, (i64)(a), 0, 0, 0, 0)
-#define S2(n, a, b) sys(n, (i64)(a), (i64)(b), 0, 0, 0)
-#define S3(n, a, b, c) sys(n, (i64)(a), (i64)(b), (i64)(c), 0, 0)
-#define S4(n, a, b, c, d) sys(n, (i64)(a), (i64)(b), (i64)(c), (i64)(d), 0)
-#define S5(n, a, b, c, d, e) sys(n, (i64)(a), (i64)(b), (i64)(c), (i64)(d), (i64)(e))
 
 enum {
-  AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_REMOVEDIR = 0x200, AT_SYMLINK_FOLLOW = 0x400,
-  AT_EMPTY_PATH = 0x1000, O_RDONLY = 0, O_NOFOLLOW_X = 0, O_CLOEXEC = 02000000,
-  ENOENT = 2, E2BIG = 7, ENOEXEC = 8, ENOMEM = 12, EINVAL = 22, ENAMETOOLONG = 36, ELOOP = 40,
-  PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4, MAP_PRIVATE = 2, MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20,
-  SIGSYS = 31, SA_SIGINFO = 4, SA_RESTORER = 0x04000000, SA_ONSTACK = 0x08000000, SA_NODEFER = 0x40000000,
-  PR_SET_NO_NEW_PRIVS = 38, SECCOMP_SET_MODE_FILTER = 1, SECCOMP_FILTER_FLAG_TSYNC = 1,
-  AF_UNIX = 1,
+  PR_SET_NO_NEW_PRIVS = 38,
+  SECCOMP_SET_MODE_FILTER = 1,
+  SECCOMP_FILTER_FLAG_TSYNC = 1,
 };
-#if defined(__x86_64__)
-enum { O_NOFOLLOW = 0400000, O_DIRECTORY = 0200000 };
-#else
-enum { O_NOFOLLOW = 0100000, O_DIRECTORY = 040000 };
-#endif
 
-// ---- tiny libc ----------------------------------------------------------------------
-
-static u64 slen(const char* s) { u64 n = 0; while (s[n]) ++n; return n; }
-static int seq(const char* a, const char* b) { while (*a && *a == *b) ++a, ++b; return *a == *b; }
-static int sprefix(const char* s, const char* p) { while (*p) if (*s++ != *p++) return 0; return 1; }
-static void* mcpy(void* d, const void* s, u64 n) { u8* dd = d; const u8* ss = s; while (n--) *dd++ = *ss++; return d; }
 void* memcpy(void* d, const void* s, u64 n) { return mcpy(d, s, n); }
-void* memset(void* d, int c, u64 n) { u8* dd = d; while (n--) *dd++ = (u8)c; return d; }
-static void puts2(const char* s) { S3(NR_write, 2, s, slen(s)); }
-static void putnum(i64 v) {
-  char b[24];
-  int k = 0;
-  u64 u = v < 0 ? (u64)-v : (u64)v;
-  do { b[k++] = (char)('0' + u % 10); u /= 10; } while (u);
-  if (v < 0) b[k++] = '-';
-  char o[24];
-  for (int i = 0; i < k; ++i) o[i] = b[k - 1 - i];
-  o[k] = 0;
-  puts2(o);
-}
+void* memset(void* d, int c, u64 n) { return mset(d, c, n); }
+
 static void die(const char* a, const char* b) {
   puts2("olddog-box: "); puts2(a); if (b) { puts2(": "); puts2(b); } puts2("\n");
   S1(NR_exit_group, 127);
   __builtin_unreachable();
 }
 
-// ---- state ----------------------------------------------------------------------------
+// ---- state -------------------------------------------------------------------
 
 #define PATH_MAX 4096
 static char g_root[PATH_MAX];       // host path of the container root, no trailing '/'
@@ -175,7 +89,303 @@ static char g_self[PATH_MAX];       // host path of olddog-box (for guest execve
 static char g_exe[PATH_MAX];        // guest path of the running program (for /proc/self/exe)
 static u64 g_guest_sigsys[4];       // the guest's own SIGSYS disposition (struct kernel_sigaction)
 
-// ---- fast path: let the kernel resolve inside the root -----------------------------------
+// ---- user-space binder client state ------------------------------------------
+
+#define MAX_BINDER_FDS 16
+typedef struct {
+  int active;
+  i32 fd;           // socket fd returned to guest as /dev/binder
+  i32 shm_fd;       // memfd from olddog-binderd
+  u64 mmap_base;    // guest's virtual address of the binder mmap region
+  u64 mmap_size;
+} BinderFd;
+
+static BinderFd g_binder_fds[MAX_BINDER_FDS];
+static u8 g_binder_tx_buf[OD_BINDER_MAX_MSG];
+static u8 g_binder_rx_buf[65536];
+
+static BinderFd* binder_find(i32 fd) {
+  for (int i = 0; i < MAX_BINDER_FDS; ++i) {
+    if (g_binder_fds[i].active && g_binder_fds[i].fd == fd) return &g_binder_fds[i];
+  }
+  return NULL;
+}
+
+static const char* binder_socket_suffix(const char* path) {
+  if (seq(path, "/dev/binder"))    return "/dev/socket/olddog_binder";
+  if (seq(path, "/dev/hwbinder"))  return "/dev/socket/olddog_hwbinder";
+  if (seq(path, "/dev/vndbinder")) return "/dev/socket/olddog_vndbinder";
+  return NULL;
+}
+
+static i64 binder_open(const char* guest_path) {
+  const char* suffix = binder_socket_suffix(guest_path);
+  if (!suffix) return -ENOENT;
+  char host_sock[PATH_MAX];
+  u64 sl = slen(suffix);
+  if (g_root_len + sl + 1 >= PATH_MAX) return -ENAMETOOLONG;
+  mcpy(host_sock, g_root, g_root_len);
+  mcpy(host_sock + g_root_len, suffix, sl + 1);
+
+  i64 sfd = unix_connect(host_sock, SOCK_STREAM);
+  if (sfd < 0) return -ENOENT;
+
+  struct od_binder_hello hello;
+  i32 shm_fd = -1;
+  int nfds = 0;
+  i64 n = recv_with_fds(sfd, &hello, sizeof hello, &shm_fd, 1, &nfds);
+  if (n != (i64)sizeof hello || hello.magic != OD_BINDER_HELLO_MAGIC || nfds != 1 || shm_fd < 0) {
+    if (shm_fd >= 0) S1(NR_close, shm_fd);
+    S1(NR_close, sfd);
+    return -EIO;
+  }
+
+  // Reuse slot if this fd number was previously tracked and closed by guest.
+  BinderFd* slot = binder_find((i32)sfd);
+  if (slot) {
+    if (slot->shm_fd >= 0) S1(NR_close, slot->shm_fd);
+  } else {
+    for (int i = 0; i < MAX_BINDER_FDS; ++i) {
+      if (!g_binder_fds[i].active) { slot = &g_binder_fds[i]; break; }
+    }
+  }
+  if (!slot) {
+    S1(NR_close, shm_fd);
+    S1(NR_close, sfd);
+    return -EMFILE;
+  }
+  slot->active = 1;
+  slot->fd = (i32)sfd;
+  slot->shm_fd = shm_fd;
+  slot->mmap_base = 0;
+  slot->mmap_size = hello.shm_size;
+  return sfd;
+}
+
+static i64 binder_mmap(BinderFd* bf, u64 addr, u64 len, int prot, int flags, u64 off) {
+  (void)flags;
+  u64 map_len = len > bf->mmap_size ? bf->mmap_size : len;
+  if (map_len == 0) map_len = bf->mmap_size;
+  // Map shared read/write so daemon writes are visible and box.c can patch BINDER_TYPE_FD handles.
+  i64 base = xmmap(addr, map_len, prot | PROT_READ | PROT_WRITE, MAP_SHARED, bf->shm_fd, off);
+  if (base < 0) return base;
+  bf->mmap_base = (u64)base;
+
+  struct od_binder_req req;
+  mset(&req, 0, sizeof req);
+  req.op = OD_BOP_SET_MMAP_BASE;
+  req.pid = (u32)S0(NR_getpid);
+  req.uid = (u32)S0(NR_geteuid);
+  req.arg = bf->mmap_base;
+  if (write_all(bf->fd, &req, sizeof req) < 0) return -EIO;
+  struct od_binder_resp resp;
+  if (read_all(bf->fd, &resp, sizeof resp) != (i64)sizeof resp) return -EIO;
+  return base;
+}
+
+static i64 binder_write_read(BinderFd* bf, struct binder_write_read* bwr) {
+  if (!bwr) return -EFAULT;
+  u32 tx_len = 0;
+  i32 out_fds[OD_BINDER_MAX_FDS];
+  int out_nfds = 0;
+
+  // Serialize BC_* stream, inlining transaction data & offsets and gathering BINDER_TYPE_FD fds.
+  const u8* wbuf = (const u8*)bwr->write_buffer;
+  u64 wpos = bwr->write_consumed;
+  u64 wend = bwr->write_size;
+  while (wpos + 4 <= wend) {
+    u32 cmd;
+    mcpy(&cmd, wbuf + wpos, 4);
+    wpos += 4;
+    if (tx_len + 4 > OD_BINDER_MAX_MSG) return -ENOMEM;
+    mcpy(g_binder_tx_buf + tx_len, &cmd, 4);
+    tx_len += 4;
+
+    switch (cmd) {
+      case BC_TRANSACTION:
+      case BC_REPLY:
+      case BC_TRANSACTION_SG:
+      case BC_REPLY_SG: {
+        int is_sg = (cmd == BC_TRANSACTION_SG || cmd == BC_REPLY_SG);
+        u32 hdr_sz = is_sg ? (u32)sizeof(struct binder_transaction_data_sg)
+                           : (u32)sizeof(struct binder_transaction_data);
+        if (wpos + hdr_sz > wend) { wpos = wend; break; }
+        struct binder_transaction_data tr;
+        mcpy(&tr, wbuf + wpos, sizeof tr);
+        if (tx_len + hdr_sz + tr.data_size + tr.offsets_size > OD_BINDER_MAX_MSG) return -ENOMEM;
+        mcpy(g_binder_tx_buf + tx_len, wbuf + wpos, hdr_sz);
+        tx_len += hdr_sz;
+        wpos += hdr_sz;
+
+        u8* dst_data = g_binder_tx_buf + tx_len;
+        if (tr.data_size > 0) {
+          mcpy(dst_data, (const void*)tr.data.ptr.buffer, tr.data_size);
+          tx_len += (u32)tr.data_size;
+        }
+        u8* dst_offs = g_binder_tx_buf + tx_len;
+        if (tr.offsets_size > 0) {
+          mcpy(dst_offs, (const void*)tr.data.ptr.offsets, tr.offsets_size);
+          tx_len += (u32)tr.offsets_size;
+          u64 noffs = tr.offsets_size / sizeof(u64);
+          for (u64 i = 0; i < noffs; ++i) {
+            u64 off;
+            mcpy(&off, dst_offs + i * sizeof(u64), sizeof(u64));
+            if (off + sizeof(struct flat_binder_object) <= tr.data_size) {
+              struct flat_binder_object* fp = (struct flat_binder_object*)(dst_data + off);
+              if (fp->hdr.type == BINDER_TYPE_FD && out_nfds < OD_BINDER_MAX_FDS) {
+                out_fds[out_nfds++] = (i32)fp->handle;
+              }
+            }
+          }
+        }
+        break;
+      }
+      case BC_FREE_BUFFER:
+      case BC_DEAD_BINDER_DONE:
+        if (wpos + 8 > wend || tx_len + 8 > OD_BINDER_MAX_MSG) { wpos = wend; break; }
+        mcpy(g_binder_tx_buf + tx_len, wbuf + wpos, 8);
+        tx_len += 8; wpos += 8;
+        break;
+      case BC_INCREFS:
+      case BC_ACQUIRE:
+      case BC_RELEASE:
+      case BC_DECREFS:
+        if (wpos + 4 > wend || tx_len + 4 > OD_BINDER_MAX_MSG) { wpos = wend; break; }
+        mcpy(g_binder_tx_buf + tx_len, wbuf + wpos, 4);
+        tx_len += 4; wpos += 4;
+        break;
+      case BC_INCREFS_DONE:
+      case BC_ACQUIRE_DONE: {
+        u32 sz = (u32)sizeof(struct binder_ptr_cookie);
+        if (wpos + sz > wend || tx_len + sz > OD_BINDER_MAX_MSG) { wpos = wend; break; }
+        mcpy(g_binder_tx_buf + tx_len, wbuf + wpos, sz);
+        tx_len += sz; wpos += sz;
+        break;
+      }
+      case BC_REQUEST_DEATH_NOTIFICATION:
+      case BC_CLEAR_DEATH_NOTIFICATION: {
+        u32 sz = (u32)sizeof(struct binder_handle_cookie);
+        if (wpos + sz > wend || tx_len + sz > OD_BINDER_MAX_MSG) { wpos = wend; break; }
+        mcpy(g_binder_tx_buf + tx_len, wbuf + wpos, sz);
+        tx_len += sz; wpos += sz;
+        break;
+      }
+      case BC_ENTER_LOOPER:
+      case BC_REGISTER_LOOPER:
+      case BC_EXIT_LOOPER:
+        break;
+      default:
+        wpos = wend;
+        break;
+    }
+  }
+
+  struct od_binder_req req;
+  mset(&req, 0, sizeof req);
+  req.op = OD_BOP_WRITE_READ;
+  req.pid = (u32)S0(NR_getpid);
+  req.uid = (u32)S0(NR_geteuid);
+  req.payload_len = tx_len;
+  req.read_size = bwr->read_size > bwr->read_consumed ? (bwr->read_size - bwr->read_consumed) : 0;
+  req.arg = bwr->write_size;
+
+  if (send_with_fds(bf->fd, &req, sizeof req, out_fds, out_nfds) != (i64)sizeof req) return -EIO;
+  if (tx_len > 0 && write_all(bf->fd, g_binder_tx_buf, tx_len) != (i64)tx_len) return -EIO;
+
+  struct od_binder_resp resp;
+  i32 in_fds[OD_BINDER_MAX_FDS];
+  int in_nfds = 0;
+  i64 rn = recv_with_fds(bf->fd, &resp, sizeof resp, in_fds, OD_BINDER_MAX_FDS, &in_nfds);
+  if (rn != (i64)sizeof resp) {
+    for (int i = 0; i < in_nfds; ++i) S1(NR_close, in_fds[i]);
+    return -EIO;
+  }
+  if (resp.read_consumed > sizeof g_binder_rx_buf) {
+    for (int i = 0; i < in_nfds; ++i) S1(NR_close, in_fds[i]);
+    return -EIO;
+  }
+  if (resp.read_consumed > 0) {
+    if (read_all(bf->fd, g_binder_rx_buf, resp.read_consumed) != (i64)resp.read_consumed) {
+      for (int i = 0; i < in_nfds; ++i) S1(NR_close, in_fds[i]);
+      return -EIO;
+    }
+    // Patch BINDER_TYPE_FD handles in received transactions with our real SCM_RIGHTS fds.
+    if (in_nfds > 0) {
+      u32 rpos = 0;
+      while (rpos + 4 <= resp.read_consumed) {
+        u32 rcmd;
+        mcpy(&rcmd, g_binder_rx_buf + rpos, 4);
+        rpos += 4;
+        if ((rcmd == BR_TRANSACTION || rcmd == BR_REPLY) &&
+            rpos + sizeof(struct binder_transaction_data) <= resp.read_consumed) {
+          struct binder_transaction_data rtr;
+          mcpy(&rtr, g_binder_rx_buf + rpos, sizeof rtr);
+          rpos += (u32)sizeof rtr;
+          if (rtr.offsets_size > 0 && rtr.data.ptr.buffer && rtr.data.ptr.offsets) {
+            u8* dbuf = (u8*)rtr.data.ptr.buffer;
+            u64* offs = (u64*)rtr.data.ptr.offsets;
+            u64 noffs = rtr.offsets_size / sizeof(u64);
+            for (u64 i = 0; i < noffs; ++i) {
+              u64 off = offs[i];
+              if (off + sizeof(struct flat_binder_object) <= rtr.data_size) {
+                struct flat_binder_object* fp = (struct flat_binder_object*)(dbuf + off);
+                if (fp->hdr.type == BINDER_TYPE_FD && (int)fp->handle < in_nfds) {
+                  fp->handle = (u32)in_fds[fp->handle];
+                }
+              }
+            }
+          }
+        } else if (rcmd == BR_INCREFS || rcmd == BR_ACQUIRE || rcmd == BR_RELEASE || rcmd == BR_DECREFS) {
+          rpos += (u32)sizeof(struct binder_ptr_cookie);
+        } else if (rcmd == BR_DEAD_BINDER || rcmd == BR_CLEAR_DEATH_NOTIFICATION_DONE) {
+          rpos += 8;
+        } else if (rcmd == BR_ERROR) {
+          rpos += 4;
+        }
+      }
+    }
+    u64 avail = bwr->read_size - bwr->read_consumed;
+    u64 copy_n = resp.read_consumed < avail ? resp.read_consumed : avail;
+    mcpy((u8*)bwr->read_buffer + bwr->read_consumed, g_binder_rx_buf, copy_n);
+    bwr->read_consumed += copy_n;
+  }
+  bwr->write_consumed = resp.write_consumed;
+  return resp.status;
+}
+
+static i64 binder_ioctl(BinderFd* bf, u64 cmd, u64 arg) {
+  switch ((u32)cmd) {
+    case BINDER_VERSION:
+      if (!arg) return -EFAULT;
+      ((struct binder_version*)arg)->protocol_version = BINDER_CURRENT_PROTOCOL_VERSION;
+      return 0;
+    case BINDER_SET_IDLE_TIMEOUT:
+    case BINDER_SET_IDLE_PRIORITY:
+      return 0;
+    case BINDER_SET_MAX_THREADS:
+    case BINDER_SET_CONTEXT_MGR:
+    case BINDER_SET_CONTEXT_MGR_EXT:
+    case BINDER_THREAD_EXIT: {
+      struct od_binder_req req;
+      mset(&req, 0, sizeof req);
+      if ((u32)cmd == BINDER_SET_MAX_THREADS) req.op = OD_BOP_SET_MAX_THREADS;
+      else if ((u32)cmd == BINDER_THREAD_EXIT) req.op = OD_BOP_THREAD_EXIT;
+      else req.op = OD_BOP_SET_CONTEXT_MGR;
+      req.pid = (u32)S0(NR_getpid);
+      req.uid = (u32)S0(NR_geteuid);
+      if (write_all(bf->fd, &req, sizeof req) < 0) return -EIO;
+      struct od_binder_resp resp;
+      if (read_all(bf->fd, &resp, sizeof resp) != (i64)sizeof resp) return -EIO;
+      return resp.status;
+    }
+    case BINDER_WRITE_READ:
+      return binder_write_read(bf, (struct binder_write_read*)arg);
+    default:
+      return -EINVAL;
+  }
+}
+
+// ---- fast path: let the kernel resolve inside the root -----------------------
 //
 // openat2(rootfd, path, RESOLVE_IN_ROOT) (Linux 5.6+) treats rootfd as "/":
 // absolute symlinks and ".." stay inside it, resolved by the kernel in one
@@ -183,8 +393,7 @@ static u64 g_guest_sigsys[4];       // the guest's own SIGSYS disposition (struc
 // kernels and for calls that need a path string.
 
 struct open_how { u64 flags, mode, resolve; };
-enum { RESOLVE_NO_MAGICLINKS = 0x02, RESOLVE_IN_ROOT = 0x10, O_PATH = 010000000, F_DUPFD_CLOEXEC = 1030,
-       O_CREAT = 0100, O_TMPFILE_BIT = 020000000, ELOOP_ = 40, EBADF = 9 };
+enum { RESOLVE_NO_MAGICLINKS = 0x02, RESOLVE_IN_ROOT = 0x10, F_DUPFD_CLOEXEC = 1030 };
 static int g_fast = 1;          // cleared if the kernel has no openat2
 static i64 g_rootfd = -1;
 
@@ -209,30 +418,33 @@ static i64 rootfd(void) {
 // Opens an absolute guest path inside the root. Returns -ENOSYS when the
 // fast path can't be used (the caller falls back).
 static i64 fast_open(const char* path, i64 flags, i64 mode) {
-  if (!g_fast) return -38;
+  if (!g_fast) return -ENOSYS;
   i64 rfd = rootfd();
-  if (rfd < 0) return -38;
+  if (rfd < 0) return -ENOSYS;
   struct open_how how;
   how.flags = (u64)flags;
   how.mode = (flags & (O_CREAT | O_TMPFILE_BIT)) ? (u64)mode : 0;  // openat2 rejects a stray mode
   how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
   i64 fd = S4(NR_openat2, rfd, path, &how, sizeof how);
-  if (fd == -38) g_fast = 0;
+  if (fd == -ENOSYS) g_fast = 0;
   return fd;
 }
 
-// Can this (dirfd, path) take the fast path? Absolute, inside the root.
-static int fast_ok(i64 dirfd, const char* path);
-
-// ---- paths ------------------------------------------------------------------------------
+// ---- paths -------------------------------------------------------------------
 
 // Guest paths under these prefixes are the host's own, untranslated.
 static int host_passthrough(const char* g) {
-  if (sprefix(g, "/proc/") || seq(g, "/proc") || sprefix(g, "/sys/") || seq(g, "/sys")) return 1;
+  if (sprefix(g, "/proc/") || seq(g, "/proc")) return 1;
+  if (sprefix(g, "/sys/") || seq(g, "/sys")) {
+    // Keep /sys/fs/selinux inside the container root so libselinux reports
+    // SELinux disabled instead of seeing the host phone's enforcing policy.
+    return !sprefix(g, "/sys/fs/selinux");
+  }
   if (sprefix(g, "/dev/") || seq(g, "/dev")) {
-    // The container's own sockets and property area live in its root.
-    return !(sprefix(g, "/dev/socket") || sprefix(g, "/dev/__properties__") || sprefix(g, "/dev/binder") ||
-             sprefix(g, "/dev/hwbinder") || sprefix(g, "/dev/vndbinder"));
+    // Container-owned devices: sockets, properties, binder, kmsg, input, graphics.
+    return !(sprefix(g, "/dev/socket") || sprefix(g, "/dev/__properties__") ||
+             sprefix(g, "/dev/binder") || sprefix(g, "/dev/hwbinder") || sprefix(g, "/dev/vndbinder") ||
+             seq(g, "/dev/kmsg") || sprefix(g, "/dev/input") || sprefix(g, "/dev/graphics"));
   }
   return 0;
 }
@@ -265,7 +477,6 @@ static int resolve(const char* base, const char* in, int follow_last, char* out)
   char work[PATH_MAX], guest[PATH_MAX], link[PATH_MAX], host[PATH_MAX];
   u64 glen = 0;
   int loops = 0;
-  // work = remaining path to walk
   u64 wl = slen(in);
   if (wl >= PATH_MAX) return -ENAMETOOLONG;
   if (in[0] == '/') {
@@ -295,8 +506,8 @@ static int resolve(const char* base, const char* in, int follow_last, char* out)
     int r = push(guest, &glen, w, n);
     if (r) return r;
     w = e;
-    if (host_passthrough(guest)) {
-      // Hand the remainder to the host unchanged.
+    if (host_passthrough(guest) &&
+        !((seq(guest, "/dev") || seq(guest, "/sys") || seq(guest, "/sys/fs")) && *w != 0)) {
       u64 rl = slen(w);
       if (glen + rl + 1 >= PATH_MAX) return -ENAMETOOLONG;
       mcpy(out, guest, glen);
@@ -304,15 +515,13 @@ static int resolve(const char* base, const char* in, int follow_last, char* out)
       return 0;
     }
     if (last && !follow_last) break;
-    // Is this component a symlink inside the root?
     if (g_root_len + glen + 1 >= PATH_MAX) return -ENAMETOOLONG;
     mcpy(host, g_root, g_root_len);
     mcpy(host + g_root_len, guest, glen + 1);
     i64 ll = S4(NR_readlinkat, AT_FDCWD, host, link, PATH_MAX - 1);
-    if (ll < 0) continue;  // not a link (or doesn't exist yet): keep walking
+    if (ll < 0) continue;
     if (++loops > 40) return -ELOOP;
     link[ll] = 0;
-    // New work = link target + remaining path.
     u64 rl = slen(w);
     if ((u64)ll + rl + 2 >= PATH_MAX) return -ENAMETOOLONG;
     char tmp[PATH_MAX];
@@ -325,7 +534,7 @@ static int resolve(const char* base, const char* in, int follow_last, char* out)
       guest[1] = 0;
       glen = 1;
     } else {
-      pop(guest, &glen);  // relative to the link's directory
+      pop(guest, &glen);
     }
   }
   if (g_root_len + glen + 1 >= PATH_MAX) return -ENAMETOOLONG;
@@ -363,7 +572,7 @@ static int guest_dir_of(i64 dirfd, char* out) {
     if (n < 0) return (int)n;
     host[n] = 0;
   }
-  if (!to_guest(host, out)) {  // a host directory (e.g. under /proc): use as is
+  if (!to_guest(host, out)) {
     mcpy(out, host, slen(host) + 1);
   }
   return 0;
@@ -372,12 +581,10 @@ static int guest_dir_of(i64 dirfd, char* out) {
 // Translates (dirfd, path) for an *at() syscall into an AT_FDCWD-relative
 // absolute host path in `out`. Empty paths (AT_EMPTY_PATH) are left alone.
 static int xlat_at(i64 dirfd, const char* path, int follow_last, char* out) {
-  if (!path) return -14;  // EFAULT
-  if (!path[0]) { out[0] = 0; return 1; }  // caller keeps dirfd
+  if (!path) return -EFAULT;
+  if (!path[0]) { out[0] = 0; return 1; }
   char base[PATH_MAX];
   if (path[0] != '/') {
-    // Relative to a directory: its guest path (host passthrough paths such
-    // as /proc/... come back unchanged and stay the host's).
     int r = guest_dir_of(dirfd, base);
     if (r) return r;
   } else {
@@ -387,7 +594,7 @@ static int xlat_at(i64 dirfd, const char* path, int follow_last, char* out) {
   return resolve(base, path, follow_last, out);
 }
 
-// ---- ELF loading -----------------------------------------------------------------------------
+// ---- ELF loading -------------------------------------------------------------
 
 typedef struct { u8 ident[16]; u16 type, machine; u32 version; u64 entry, phoff, shoff; u32 flags;
                  u16 ehsize, phentsize, phnum, shentsize, shnum, shstrndx; } Ehdr;
@@ -400,7 +607,7 @@ enum { AT_NULL = 0, AT_PHDR = 3, AT_PHENT = 4, AT_PHNUM = 5, AT_PAGESZ = 6, AT_B
 
 typedef struct { u64 base, entry, phdr, phnum; char interp[PATH_MAX]; } Image;
 
-static u64 g_auxv_host[64];  // host auxv values by type (those we forward)
+static u64 g_auxv_host[64];
 
 static int load_elf(const char* host_path, Image* img) {
   i64 fd = S3(NR_openat, AT_FDCWD, host_path, O_RDONLY | O_CLOEXEC);
@@ -426,7 +633,7 @@ static int load_elf(const char* host_path, Image* img) {
   }
   u64 bias = 0;
   if (eh.type == ET_DYN) {
-    i64 m = xmmap(0, hi - lo, 0 /* PROT_NONE */, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    i64 m = xmmap(0, hi - lo, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m < 0) { S1(NR_close, fd); return (int)m; }
     bias = (u64)m - lo;
   }
@@ -452,7 +659,7 @@ static int load_elf(const char* host_path, Image* img) {
     u64 mem_end = bias + p->vaddr + p->memsz;
     if (p->memsz > p->filesz) {
       u64 zero_from = file_end, page_end = (file_end + page - 1) & ~(page - 1);
-      if (p->filesz && page_end > zero_from) memset((void*)zero_from, 0, page_end - zero_from);
+      if (p->filesz && page_end > zero_from) mset((void*)zero_from, 0, page_end - zero_from);
       if (mem_end > page_end) {
         i64 m = xmmap(page_end, mem_end - page_end, prot, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
         if (m < 0) { S1(NR_close, fd); return (int)m; }
@@ -468,7 +675,6 @@ static int load_elf(const char* host_path, Image* img) {
   return 0;
 }
 
-// Loads guest program `guest_path` (+ its interpreter) and jumps to it.
 __attribute__((noreturn)) static void exec_guest(const char* guest_path, char** argv, char** envp) {
   char host[PATH_MAX];
   if (resolve("/", guest_path, 1, host)) die("can't resolve", guest_path);
@@ -487,7 +693,6 @@ __attribute__((noreturn)) static void exec_guest(const char* guest_path, char** 
   }
   mcpy(g_exe, guest_path, slen(guest_path) + 1);
 
-  // Fresh 8 MiB stack with the Linux initial process layout.
   const u64 stack_size = 8ul << 20;
   i64 sm = xmmap(0, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (sm < 0) die("no memory for the stack", NULL);
@@ -531,11 +736,9 @@ __attribute__((noreturn)) static void exec_guest(const char* guest_path, char** 
   jump_to(entry, sp);
 }
 
-// ---- the SIGSYS handler ----------------------------------------------------------------------
+// ---- the SIGSYS handler ------------------------------------------------------
 
 static i64 do_execve(const char* path, char** argv, char** envp) {
-  // Re-run olddog-box on the new program; the seccomp filter survives exec,
-  // and the box re-arms its handler before doing anything else.
   char host[PATH_MAX];
   int r = resolve("/", path[0] == '/' ? path : path, 1, host);
   if (path[0] != '/') {
@@ -570,16 +773,17 @@ static void on_sigsys(int sig, void* info, void* uc) {
   i64 a[6];
   for (int i = 0; i < 6; ++i) a[i] = *uc_arg(uc, i);
   char p1[PATH_MAX], p2[PATH_MAX];
-  i64 r = -38;  // ENOSYS
+  i64 r = -ENOSYS;
   int x;
 #define AT1(dfd, path, follow, out) ((x = xlat_at((dfd), (const char*)(path), (follow), (out))) < 0 ? x : x)
 #define FAILED(v) ((v) < 0)
   switch (nr) {
     case NR_openat2: {
-      // The guest's own openat2: honour its flags, but resolve inside the root.
+      const char* path = (const char*)a[1];
+      if (path && binder_socket_suffix(path)) { r = binder_open(path); break; }
       const struct open_how* h = (const struct open_how*)a[2];
       if (!h || (u64)a[3] < sizeof(struct open_how)) { r = -EINVAL; break; }
-      if (fast_ok(a[0], (const char*)a[1])) {
+      if (fast_ok(a[0], path)) {
         i64 rfd = rootfd();
         struct open_how how = *h;
         how.resolve |= RESOLVE_IN_ROOT;
@@ -590,15 +794,34 @@ static void on_sigsys(int sig, void* info, void* uc) {
       r = S4(NR_openat2, AT_FDCWD, p1, a[2], a[3]);
       break;
     }
-    case NR_openat:
-      if (fast_ok(a[0], (const char*)a[1]) && (r = fast_open((const char*)a[1], a[2], a[3])) != -38) break;
+    case NR_openat: {
+      const char* path = (const char*)a[1];
+      if (path && binder_socket_suffix(path)) { r = binder_open(path); break; }
+      if (fast_ok(a[0], path) && (r = fast_open(path, a[2], a[3])) != -ENOSYS) break;
       if (FAILED(x = AT1(a[0], a[1], !(a[2] & O_NOFOLLOW), p1))) { r = x; break; }
       r = x == 1 ? S4(NR_openat, a[0], a[1], a[2], a[3]) : S4(NR_openat, AT_FDCWD, p1, a[2], a[3]);
       break;
+    }
+    case NR_mmap: {
+      BinderFd* bf = binder_find((i32)a[4]);
+      if (bf) {
+        r = binder_mmap(bf, (u64)a[0], (u64)a[1], (int)a[2], (int)a[3], (u64)a[5]);
+      } else {
+        // Non-binder file mmap: pass through directly.
+        r = xmmap((u64)a[0], (u64)a[1], (int)a[2], (int)a[3], a[4], (u64)a[5]);
+      }
+      break;
+    }
+    case NR_ioctl: {
+      BinderFd* bf = binder_find((i32)a[0]);
+      if (bf) r = binder_ioctl(bf, (u64)a[1], (u64)a[2]);
+      else r = S3(NR_ioctl, a[0], a[1], a[2]);
+      break;
+    }
     case NR_newfstatat:
       if (fast_ok(a[0], (const char*)a[1])) {
         i64 fd = fast_open((const char*)a[1], O_PATH | ((a[3] & AT_SYMLINK_NOFOLLOW) ? O_NOFOLLOW : 0), 0);
-        if (fd != -38) {
+        if (fd != -ENOSYS) {
           r = fd < 0 ? fd : S4(NR_newfstatat, fd, "", a[2], AT_EMPTY_PATH);
           if (fd >= 0) S1(NR_close, fd);
           break;
@@ -610,7 +833,7 @@ static void on_sigsys(int sig, void* info, void* uc) {
     case NR_statx:
       if (fast_ok(a[0], (const char*)a[1])) {
         i64 fd = fast_open((const char*)a[1], O_PATH | ((a[2] & AT_SYMLINK_NOFOLLOW) ? O_NOFOLLOW : 0), 0);
-        if (fd != -38) {
+        if (fd != -ENOSYS) {
           r = fd < 0 ? fd : S5(NR_statx, fd, "", (a[2] & ~AT_SYMLINK_NOFOLLOW) | AT_EMPTY_PATH, a[3], a[4]);
           if (fd >= 0) S1(NR_close, fd);
           break;
@@ -633,22 +856,26 @@ static void on_sigsys(int sig, void* info, void* uc) {
         r = (i64)n;
         break;
       }
+      if (seq(path, "/proc/self/root")) {
+        if ((u64)a[3] > 0) ((char*)a[2])[0] = '/';
+        r = (u64)a[3] > 0 ? 1 : 0;
+        break;
+      }
       char buf[PATH_MAX];
-      i64 n = -38;
+      i64 n = -ENOSYS;
       if (fast_ok(a[0], path)) {
         i64 fd = fast_open(path, O_PATH | O_NOFOLLOW, 0);
-        if (fd != -38) {
+        if (fd != -ENOSYS) {
           n = fd < 0 ? fd : S4(NR_readlinkat, fd, "", buf, PATH_MAX - 1);
           if (fd >= 0) S1(NR_close, fd);
         }
       }
-      if (n == -38) {
+      if (n == -ENOSYS) {
         if (FAILED(x = AT1(a[0], a[1], 0, p1))) { r = x; break; }
         n = S4(NR_readlinkat, AT_FDCWD, p1, buf, PATH_MAX - 1);
       }
       if (n < 0) { r = n; break; }
       buf[n] = 0;
-      // /proc/self/fd/N and friends point at host paths: show guest ones.
       char g[PATH_MAX];
       const char* out = sprefix(path, "/proc/") && to_guest(buf, g) ? g : buf;
       u64 l = slen(out);
@@ -664,12 +891,17 @@ static void on_sigsys(int sig, void* info, void* uc) {
     case NR_mknodat:
       if (FAILED(x = AT1(a[0], a[1], 0, p1))) { r = x; break; }
       r = S4(NR_mknodat, AT_FDCWD, p1, a[2], a[3]);
+      if (r == -EPERM || r == -EACCES) {
+        i64 fd = S4(NR_openat, AT_FDCWD, p1, O_CREAT | O_WRONLY | O_CLOEXEC, 0666);
+        if (fd >= 0) S1(NR_close, fd);
+        r = 0;
+      }
       break;
     case NR_unlinkat:
       if (FAILED(x = AT1(a[0], a[1], 0, p1))) { r = x; break; }
       r = S3(NR_unlinkat, AT_FDCWD, p1, a[2]);
       break;
-    case NR_symlinkat:  // the target is stored as written; only the new link's path is ours
+    case NR_symlinkat:
       if (FAILED(x = AT1(a[1], a[2], 0, p1))) { r = x; break; }
       r = S3(NR_symlinkat, a[0], AT_FDCWD, p1);
       break;
@@ -687,13 +919,15 @@ static void on_sigsys(int sig, void* info, void* uc) {
     case NR_fchmodat:
       if (FAILED(x = AT1(a[0], a[1], 1, p1))) { r = x; break; }
       r = S3(NR_fchmodat, AT_FDCWD, p1, a[2]);
+      if (r == -EPERM) r = 0;
       break;
     case NR_fchownat:
       if (FAILED(x = AT1(a[0], a[1], !(a[4] & AT_SYMLINK_NOFOLLOW), p1))) { r = x; break; }
       r = x == 1 ? S5(NR_fchownat, a[0], a[1], a[2], a[3], a[4]) : S5(NR_fchownat, AT_FDCWD, p1, a[2], a[3], a[4]);
+      if (r == -EPERM) r = 0;  // init chowns files to system/graphics/etc.
       break;
     case NR_utimensat:
-      if (!a[1]) { r = S4(NR_utimensat, a[0], 0, a[2], a[3]); break; }  // futimens
+      if (!a[1]) { r = S4(NR_utimensat, a[0], 0, a[2], a[3]); break; }
       if (FAILED(x = AT1(a[0], a[1], !(a[3] & AT_SYMLINK_NOFOLLOW), p1))) { r = x; break; }
       r = S4(NR_utimensat, AT_FDCWD, p1, a[2], a[3]);
       break;
@@ -702,14 +936,23 @@ static void on_sigsys(int sig, void* info, void* uc) {
       break;
     case NR_execveat:
       if (a[1] && ((const char*)a[1])[0] == '/') r = do_execve((const char*)a[1], (char**)a[2], (char**)a[3]);
-      else r = -EINVAL;  // fd-relative exec: not yet
+      else r = -EINVAL;
       break;
     case NR_chdir:
       if (FAILED(x = AT1(AT_FDCWD, a[0], 1, p1))) { r = x; break; }
       r = S1(NR_chdir, p1);
       break;
     case NR_chroot: case NR_mount: case NR_umount2:
-      r = 0;  // the container is already the guest's whole world
+    case NR_setuid: case NR_setgid: case NR_setresuid: case NR_setresgid:
+    case NR_setreuid: case NR_setregid: case NR_setfsuid: case NR_setfsgid:
+    case NR_setgroups: case NR_capset: case NR_sethostname: case NR_setdomainname:
+      r = 0;  // emulated privileged ops for Android init & services
+      break;
+    case NR_setpriority:
+    case NR_ioprio_set:
+    case NR_sched_setscheduler:
+      r = S3(nr, a[0], a[1], a[2]);
+      if (r == -EPERM || r == -EACCES) r = 0;
       break;
     case NR_getcwd: {
       char h[PATH_MAX], g[PATH_MAX];
@@ -717,7 +960,7 @@ static void on_sigsys(int sig, void* info, void* uc) {
       if (n < 0) { r = n; break; }
       const char* out = to_guest(h, g) ? g : h;
       u64 l = slen(out) + 1;
-      if (l > (u64)a[1]) { r = -34; break; }  // ERANGE
+      if (l > (u64)a[1]) { r = -ERANGE; break; }
       mcpy((void*)a[0], out, l);
       r = (i64)l;
       break;
@@ -734,10 +977,13 @@ static void on_sigsys(int sig, void* info, void* uc) {
     case NR_listxattr: case NR_llistxattr: case NR_removexattr:
       if (FAILED(x = AT1(AT_FDCWD, a[0], nr != NR_lgetxattr && nr != NR_lsetxattr && nr != NR_llistxattr, p1))) { r = x; break; }
       r = S5(nr, p1, a[1], a[2], a[3], a[4]);
+      if ((nr == NR_setxattr || nr == NR_lsetxattr || nr == NR_removexattr) &&
+          (r == -EPERM || r == -EOPNOTSUPP)) {
+        r = 0;  // ignore SELinux restorecon failures in rootless container
+      }
       break;
     case NR_connect:
     case NR_bind: {
-      // Unix sockets with a filesystem path (e.g. /dev/socket/logdw).
       const u16* fam = (const u16*)a[1];
       if (a[1] && a[2] > 2 && *fam == AF_UNIX && ((const char*)a[1])[2] != 0) {
         char name[110] = {0};
@@ -756,8 +1002,7 @@ static void on_sigsys(int sig, void* info, void* uc) {
       }
       break;
     }
-    // The filter only sends these here when they'd touch ROOT_FD.
-    case NR_close_range:  // close everything asked for except our root fd
+    case NR_close_range:
       r = 0;
       if ((u64)a[0] < ROOT_FD) r = S3(NR_close_range, a[0], ROOT_FD - 1, a[2]);
       if (r == 0 && (u32)a[1] > ROOT_FD) r = S3(NR_close_range, ROOT_FD + 1, a[1], a[2]);
@@ -766,17 +1011,12 @@ static void on_sigsys(int sig, void* info, void* uc) {
     case NR_dup2:
 #endif
     case NR_dup3:
-      r = -16;  // EBUSY: fd 900 is the container's
+      r = -EBUSY;
       break;
-#if defined(__x86_64__)
-    case 3:  // close(ROOT_FD)
-#else
     case NR_close:
-#endif
-      r = 0;  // pretend; the number stays taken, so the guest never gets it back
+      r = 0;
       break;
     case NR_rt_sigaction:
-      // Keep our SIGSYS handler; remember the guest's wish instead.
       if (a[0] == SIGSYS) {
         if (a[2]) mcpy((void*)a[2], g_guest_sigsys, sizeof g_guest_sigsys);
         if (a[1]) mcpy(g_guest_sigsys, (void*)a[1], sizeof g_guest_sigsys);
@@ -786,9 +1026,8 @@ static void on_sigsys(int sig, void* info, void* uc) {
       }
       break;
     case NR_rt_sigprocmask: {
-      // SIGSYS must stay deliverable, or the next trap would kill the guest.
       u64 set;
-      if (a[1] && (a[0] == 0 /* SIG_BLOCK */ || a[0] == 2 /* SIG_SETMASK */)) {
+      if (a[1] && (a[0] == 0 || a[0] == 2)) {
         set = *(u64*)a[1] & ~(1ul << (SIGSYS - 1));
         r = S4(NR_rt_sigprocmask, a[0], &set, a[2], a[3]);
       } else {
@@ -797,11 +1036,13 @@ static void on_sigsys(int sig, void* info, void* uc) {
       break;
     }
 #if defined(__x86_64__)
-    // Legacy path calls: forward to the *at() forms.
-    case NR_open:
+    case NR_open: {
+      const char* path = (const char*)a[0];
+      if (path && binder_socket_suffix(path)) { r = binder_open(path); break; }
       if (FAILED(x = AT1(AT_FDCWD, a[0], !(a[1] & O_NOFOLLOW), p1))) { r = x; break; }
       r = S4(NR_openat, AT_FDCWD, p1, a[1], a[2]);
       break;
+    }
     case NR_stat: case NR_lstat:
       if (FAILED(x = AT1(AT_FDCWD, a[0], nr == NR_stat, p1))) { r = x; break; }
       r = S4(NR_newfstatat, AT_FDCWD, p1, a[1], nr == NR_lstat ? AT_SYMLINK_NOFOLLOW : 0);
@@ -824,10 +1065,17 @@ static void on_sigsys(int sig, void* info, void* uc) {
         case NR_mkdir: r = S3(NR_mkdirat, AT_FDCWD, p1, a[1]); break;
         case NR_rmdir: r = S3(NR_unlinkat, AT_FDCWD, p1, AT_REMOVEDIR); break;
         case NR_unlink: r = S3(NR_unlinkat, AT_FDCWD, p1, 0); break;
-        case NR_chmod: r = S3(NR_fchmodat, AT_FDCWD, p1, a[1]); break;
-        case NR_chown: r = S5(NR_fchownat, AT_FDCWD, p1, a[1], a[2], 0); break;
-        case NR_lchown: r = S5(NR_fchownat, AT_FDCWD, p1, a[1], a[2], AT_SYMLINK_NOFOLLOW); break;
-        case NR_mknod: r = S4(NR_mknodat, AT_FDCWD, p1, a[1], a[2]); break;
+        case NR_chmod: r = S3(NR_fchmodat, AT_FDCWD, p1, a[1]); if (r == -EPERM) r = 0; break;
+        case NR_chown: r = S5(NR_fchownat, AT_FDCWD, p1, a[1], a[2], 0); if (r == -EPERM) r = 0; break;
+        case NR_lchown: r = S5(NR_fchownat, AT_FDCWD, p1, a[1], a[2], AT_SYMLINK_NOFOLLOW); if (r == -EPERM) r = 0; break;
+        case NR_mknod:
+          r = S4(NR_mknodat, AT_FDCWD, p1, a[1], a[2]);
+          if (r == -EPERM || r == -EACCES) {
+            i64 fd = S4(NR_openat, AT_FDCWD, p1, O_CREAT | O_WRONLY | O_CLOEXEC, 0666);
+            if (fd >= 0) S1(NR_close, fd);
+            r = 0;
+          }
+          break;
         default: r = S2(NR_utime, p1, a[1]); break;
       }
       break;
@@ -845,14 +1093,18 @@ static void on_sigsys(int sig, void* info, void* uc) {
   *uc_ret(uc) = r;
 }
 
-// ---- seccomp ----------------------------------------------------------------------------------
+// ---- seccomp -----------------------------------------------------------------
 
 typedef struct { u16 code; u8 jt, jf; u32 k; } Filter;
-enum { LD_W_ABS = 0x20, JEQ_K = 0x15, JGT_K = 0x25, JGE_K = 0x35, JA = 0x05, RET_K = 0x06 };
+enum {
+  LD_W_ABS = 0x20,
+  ALU_AND_K = 0x54,
+  JEQ_K = 0x15, JGT_K = 0x25, JGE_K = 0x35,
+  JA = 0x05, RET_K = 0x06,
+};
 #define RET_ALLOW 0x7fff0000u
-#define RET_TRAP 0x00030000u
-#define RET_KILL 0x80000000u
-// struct seccomp_data: nr @0, arch @4, ip @8, args[6] @16
+#define RET_TRAP  0x00030000u
+#define RET_KILL  0x80000000u
 #define ARG_LO(i) (16 + 8 * (i))
 #define ARG_HI(i) (16 + 8 * (i) + 4)
 
@@ -862,6 +1114,9 @@ static const int kTrapped[] = {
     NR_execve, NR_execveat, NR_chdir, NR_chroot, NR_mount, NR_umount2, NR_getcwd, NR_statfs, NR_truncate,
     NR_inotify_add_watch, NR_getxattr, NR_lgetxattr, NR_setxattr, NR_lsetxattr, NR_listxattr, NR_llistxattr,
     NR_removexattr, NR_connect, NR_bind, NR_rt_sigaction, NR_rt_sigprocmask, NR_openat2,
+    NR_setuid, NR_setgid, NR_setresuid, NR_setresgid, NR_setreuid, NR_setregid, NR_setfsuid, NR_setfsgid,
+    NR_setgroups, NR_capset, NR_sethostname, NR_setdomainname, NR_setpriority, NR_ioprio_set,
+    NR_sched_setscheduler,
 #if defined(__x86_64__)
     NR_open, NR_stat, NR_lstat, NR_access, NR_readlink, NR_mkdir, NR_rmdir, NR_unlink, NR_chmod, NR_chown,
     NR_lchown, NR_mknod, NR_utime, NR_rename, NR_link, NR_symlink,
@@ -869,19 +1124,17 @@ static const int kTrapped[] = {
 };
 #define NTRAPPED (int)(sizeof kTrapped / sizeof kTrapped[0])
 
-// A tiny BPF assembler with forward labels.
-enum { L_ALLOW, L_TRAP, L_CLOSE, L_DUP, L_CLOSE_RANGE, L_COUNT };
+enum { L_ALLOW, L_TRAP, L_CLOSE, L_DUP, L_CLOSE_RANGE, L_IOCTL, L_MMAP, L_COUNT };
 typedef struct {
-  Filter insn[256];
+  Filter insn[512];
   int n;
   int label[L_COUNT];
-  struct { int at, label, which; } fix[128];  // which: 0 = jt, 1 = jf, 2 = JA k
+  struct { int at, label, which; } fix[256];
   int nfix;
 } Asm;
 static void emit(Asm* a, u16 code, u32 k) { a->insn[a->n++] = (Filter){code, 0, 0, k}; }
-// Conditional jump: to `t` if true, else fall through (or to `f` >= 0).
 static void jcond(Asm* a, u16 code, u32 k, int t, int f) {
-  a->fix[a->nfix++] = (typeof(a->fix[0])){a->n, t, 0};
+  if (t >= 0) a->fix[a->nfix++] = (typeof(a->fix[0])){a->n, t, 0};
   if (f >= 0) a->fix[a->nfix++] = (typeof(a->fix[0])){a->n, f, 1};
   emit(a, code, k);
 }
@@ -894,7 +1147,7 @@ static void link_asm(Asm* a) {
   for (int i = 0; i < a->nfix; ++i) {
     const int d = a->label[a->fix[i].label] - a->fix[i].at - 1;
     if (d < 0) die("seccomp filter: backward jump", NULL);
-    if (a->fix[i].which == 2) { a->insn[a->fix[i].at].k = (u32)d; continue; }  // JA has a 32-bit offset
+    if (a->fix[i].which == 2) { a->insn[a->fix[i].at].k = (u32)d; continue; }
     if (d > 255) die("seccomp filter too large", NULL);
     if (a->fix[i].which == 0) a->insn[a->fix[i].at].jt = (u8)d;
     else a->insn[a->fix[i].at].jf = (u8)d;
@@ -905,41 +1158,59 @@ static void install_filter(void) {
   static Asm A;
   Asm* a = &A;
   emit(a, LD_W_ABS, 4);  // arch
-  jcond(a, JEQ_K, AUDIT_ARCH_SELF, L_COUNT + 0, -1);
-  // (patched below: on match skip the KILL)
-  a->nfix--;
-  a->insn[a->n - 1].jt = 1;
+  a->insn[a->n++] = (Filter){JEQ_K, 1, 0, AUDIT_ARCH_SELF};
   emit(a, RET_K, RET_KILL);
-  emit(a, LD_W_ABS, ARG_LO(5));  // the box's own calls carry MAGIC in arg 5
-  a->insn[a->n] = (Filter){JEQ_K, 0, 3, (u32)MAGIC};
-  a->n++;
+  // The box's own calls carry MAGIC in arg 5 (note: mmap uses arg 5 as file offset,
+  // and we never trap anonymous mmap; non-binder file mmap from inside box_main
+  // happens before install_filter or uses xmmap which we allow when from box).
+  emit(a, LD_W_ABS, ARG_LO(5));
+  a->insn[a->n++] = (Filter){JEQ_K, 0, 3, (u32)MAGIC};
   emit(a, LD_W_ABS, ARG_HI(5));
-  a->insn[a->n] = (Filter){JEQ_K, 0, 1, (u32)(MAGIC >> 32)};
-  a->n++;
+  a->insn[a->n++] = (Filter){JEQ_K, 0, 1, (u32)(MAGIC >> 32)};
   emit(a, RET_K, RET_ALLOW);
   emit(a, LD_W_ABS, 0);  // nr
-#if defined(__x86_64__)
-  jcond(a, JEQ_K, 3 /* close */, L_CLOSE, -1);
-  jcond(a, JEQ_K, NR_dup2, L_DUP, -1);
-#else
   jcond(a, JEQ_K, NR_close, L_CLOSE, -1);
+#if defined(__x86_64__)
+  jcond(a, JEQ_K, NR_dup2, L_DUP, -1);
 #endif
   jcond(a, JEQ_K, NR_dup3, L_DUP, -1);
   jcond(a, JEQ_K, NR_close_range, L_CLOSE_RANGE, -1);
+  jcond(a, JEQ_K, NR_ioctl, L_IOCTL, -1);
+  jcond(a, JEQ_K, NR_mmap, L_MMAP, -1);
   for (int i = 0; i < NTRAPPED; ++i) jcond(a, JEQ_K, (u32)kTrapped[i], L_TRAP, -1);
-  jump(a, L_ALLOW);  // everything else runs untouched
-  place(a, L_CLOSE);  // close(ROOT_FD) only
+  jump(a, L_ALLOW);
+
+  place(a, L_CLOSE);
   emit(a, LD_W_ABS, ARG_LO(0));
   jcond(a, JEQ_K, ROOT_FD, L_TRAP, L_ALLOW);
-  place(a, L_DUP);  // dup2/dup3 onto ROOT_FD only
+
+  place(a, L_DUP);
   emit(a, LD_W_ABS, ARG_LO(1));
   jcond(a, JEQ_K, ROOT_FD, L_TRAP, L_ALLOW);
-  place(a, L_CLOSE_RANGE);  // first <= ROOT_FD <= last
+
+  place(a, L_CLOSE_RANGE);
   emit(a, LD_W_ABS, ARG_LO(0));
   jcond(a, JGT_K, ROOT_FD, L_ALLOW, -1);
   emit(a, LD_W_ABS, ARG_LO(1));
   jcond(a, JGE_K, ROOT_FD, L_TRAP, L_ALLOW);
-  // BPF only jumps forward, so the two exits come last.
+
+  // Only trap Binder ioctls (type byte 'b' = 0x62 in bits [15:8]).
+  place(a, L_IOCTL);
+  emit(a, LD_W_ABS, ARG_LO(1));
+  emit(a, ALU_AND_K, 0xff00u);
+  jcond(a, JEQ_K, (u32)('b' << 8), L_TRAP, L_ALLOW);
+
+  // Only trap file-backed mmap with offset == 0 (Binder always maps at offset 0).
+  // Anonymous mmap (fd == -1) and nonzero offsets run natively with zero overhead.
+  place(a, L_MMAP);
+  emit(a, LD_W_ABS, ARG_LO(4));  // fd
+  jcond(a, JEQ_K, 0xffffffffu, L_ALLOW, -1);
+  emit(a, LD_W_ABS, ARG_LO(5));  // offset low
+  jcond(a, JEQ_K, 0, -1, L_ALLOW);
+  // Check if called from inside box itself (IP >= 0x3000000000): allow!
+  emit(a, LD_W_ABS, 12);  // ip high 32 bits
+  jcond(a, JEQ_K, 0x30u, L_ALLOW, L_TRAP);
+
   place(a, L_ALLOW);
   emit(a, RET_K, RET_ALLOW);
   place(a, L_TRAP);
@@ -952,7 +1223,6 @@ static void install_filter(void) {
 }
 
 static void install_handler(void) {
-  // struct kernel_sigaction: handler, flags, restorer, mask
   u64 act[4] = {(u64)on_sigsys, SA_SIGINFO | SA_NODEFER, 0, 0};
 #if HAVE_RESTORER
   act[1] |= SA_RESTORER;
@@ -961,7 +1231,7 @@ static void install_handler(void) {
   if (S4(NR_rt_sigaction, SIGSYS, act, NULL, 8) != 0) die("can't install the SIGSYS handler", NULL);
 }
 
-// ---- main ------------------------------------------------------------------------------------
+// ---- main --------------------------------------------------------------------
 
 __attribute__((used, noreturn)) void box_main(u64* sp) {
   int argc = (int)sp[0];
@@ -985,7 +1255,7 @@ __attribute__((used, noreturn)) void box_main(u64* sp) {
     } else if (seq(argv[i], "--argv0") && i + 1 < argc) {
       argv0 = argv[++i];
     } else if (seq(argv[i], "--in-box")) {
-      in_box = 1;  // started by a guest execve: the filter is already in place
+      in_box = 1;
     } else {
       die("unknown option", argv[i]);
     }
@@ -994,7 +1264,6 @@ __attribute__((used, noreturn)) void box_main(u64* sp) {
     puts2("usage: olddog-box --root DIR /guest/program [args...]\n");
     S1(NR_exit_group, 2);
   }
-  // Our own path, for guest execve (readlink of /proc/self/exe is the host's view).
   i64 n = S4(NR_readlinkat, AT_FDCWD, "/proc/self/exe", g_self, PATH_MAX - 1);
   if (n < 0) die("can't find myself", NULL);
   g_self[n] = 0;
@@ -1003,11 +1272,9 @@ __attribute__((used, noreturn)) void box_main(u64* sp) {
   rootfd();
   if (!in_box) {
     install_filter();
-    // A fresh guest starts in its root directory.
     char cwd[PATH_MAX], g[PATH_MAX];
     if (S2(NR_getcwd, cwd, PATH_MAX) < 0 || !to_guest(cwd, g)) S1(NR_chdir, g_root);
   }
-  // The program path and argv[0] share a slot: read the path first.
   const char* program = argv[i];
   char** gargv = argv + i;
   if (argv0) gargv[0] = (char*)argv0;

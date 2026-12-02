@@ -14,6 +14,7 @@ sealed interface RomState {
     data class Downloading(val downloaded: Long, val total: Long?) : RomState
     data object Queued : RomState
     data class Verifying(val done: Long, val total: Long) : RomState
+    data class Unpacking(val stage: String, val done: Long, val total: Long) : RomState
     data object Ready : RomState                 // checksum matched
     data object ReadyUnverified : RomState       // custom ROM without a checksum
     data class Failed(val reason: String) : RomState
@@ -27,6 +28,8 @@ sealed interface RomState {
 class RomStore(private val context: Context) {
     private val dm = context.getSystemService(DownloadManager::class.java)
     private val dir: File = File(context.getExternalFilesDir(null) ?: context.filesDir, "roms").apply { mkdirs() }
+    // Unpacked container rootfs must live on internal storage (ext4/f2fs) for symlinks and Unix sockets.
+    private val rootfsRoot: File = File(context.filesDir, "rootfs").apply { mkdirs() }
     private val customFile = File(context.filesDir, "custom_roms.json")
     private val prefs = context.getSharedPreferences("rom_downloads", Context.MODE_PRIVATE)
 
@@ -48,6 +51,9 @@ class RomStore(private val context: Context) {
 
     fun file(rom: RomEntry) = File(dir, rom.fileName)
     private fun verifiedMarker(rom: RomEntry) = File(dir, rom.fileName + ".verified")
+    fun rootfsDir(rom: RomEntry) = File(rootfsRoot, rom.id.replace(Regex("[^a-zA-Z0-9._-]"), "_"))
+    private fun unpackedMarker(rom: RomEntry) = File(rootfsDir(rom), ".olddog_unpacked")
+    fun isUnpacked(rom: RomEntry): Boolean = unpackedMarker(rom).exists()
 
     fun bytesFree(): Long = dir.usableSpace
 
@@ -75,6 +81,17 @@ class RomStore(private val context: Context) {
     fun delete(rom: RomEntry) {
         cancel(rom)
         verifiedMarker(rom).delete()
+        rootfsDir(rom).deleteRecursively()
+    }
+
+    /** Unpacks a downloaded ROM into its container rootfs directory if not already unpacked. */
+    suspend fun unpack(rom: RomEntry, onProgress: (String, Long, Long) -> Unit): File {
+        val target = rootfsDir(rom)
+        if (!isUnpacked(rom)) {
+            RomUnpacker.unpack(file(rom), target, onProgress)
+            unpackedMarker(rom).writeText("1")
+        }
+        return target
     }
 
     /** Current state from the DownloadManager and the files on disk. */

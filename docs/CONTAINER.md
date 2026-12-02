@@ -83,16 +83,35 @@ so a guest that closes all its descriptors can't break path resolution.
 ## Plan
 
 1. **ROM downloads:** catalog, verified downloads, custom links. **Done (app).**
-2. **Rootfs from a GSI:** extract `system.img` (ext4) and its APEXes. **Done
-   as a dev tool** (`container/tools/gsi-to-rootfs.sh`); the app needs its own
-   ext4 reader. Then add OldDog's overlay (init scripts, HALs, properties).
-3. **Starting processes:** user-space loader plus seccomp path redirection.
-   **Working** (olddog-box). Next: `openat2` fast path, `/proc/self/*`
-   views, and running Android's `init`.
-4. **Binder in user space:** the hardest part. Emulate the binder driver's
-   protocol (from AOSP's open-source libbinder) for the guest's processes.
-5. **Graphics:** a renderer in the app fed by guest GLES/gralloc HALs over
-   shared memory and sockets (AOSP's emulator graphics stack is one
-   open-source option to build on).
-6. **Input, audio, sensors:** socket-backed HALs.
-7. **32-bit apps:** the translator as the guest's native bridge.
+2. **Rootfs from a GSI:** extract `system.img` (raw or Android sparse ext4) and
+   its APEXes. **Done** both as a dev tool (`container/tools/gsi-to-rootfs.sh`)
+   and inside the Android app (`SparseImage.kt`, `Ext4Extractor.kt`,
+   `RomUnpacker.kt`).
+3. **Starting processes & Android `init`:** user-space loader + seccomp path
+   redirection (`olddog-box`), privileged syscall emulation (`setuid`/`setgid`/
+   `setgroups`/`chown`/`mknod`/`setxattr`/SELinux hiding), and container boot
+   supervisor + AOSP bionic-compatible System Property Service (`olddog-init`,
+   `/dev/__properties__` trie + `/dev/socket/property_service`). **Implemented
+   & tested (`make -C container test-unit`).**
+4. **Binder in user space:** `olddog-binderd` + transparent `openat`/`mmap`/
+   `ioctl` interception in `olddog-box` for `/dev/binder`, `/dev/hwbinder`, and
+   `/dev/vndbinder` (context manager, handle/node translation, `BINDER_TYPE_FD`
+   over `SCM_RIGHTS`, `BC_FREE_BUFFER`, death notifications). **Implemented &
+   tested (`make -C container test-unit`).**
+5. **Graphics & input:** shared-memory double-buffered RGBA8888 framebuffer
+   (`olddog-display` ↔ `DisplayBridge.kt` `SurfaceView`), Unix-socket
+   multi-touch/key bridge (`InputBridge.kt` ↔ `/dev/input/event0`), and
+   freestanding AOSP `gralloc.olddog.so` + `hwcomposer.olddog.so` HALs
+   (`container/hal/`). **Implemented & tested (`make -C container test-unit`).**
+6. **Running on the phone:** ARM64 static binaries + AOSP HALs packaged in
+   `app/src/main/jniLibs/arm64-v8a/lib*.so`, in-app ROM unpacker, **"Boot"**
+   button in the ROMs tab, full-screen `RomBootActivity` with live boot
+   console and virtual navigation bar, and on-device APK manifest patcher +
+   APK Signature Scheme v2 signer (`AxmlPatcher.kt`, `ApkSigner.kt`,
+   `ApkRepackager.kt`). **Implemented.**
+7. **32-bit apps:** `libnb_olddog.so` (`translator/src/native_bridge.cpp`)
+   exposes AOSP `NativeBridgeCallbacks` v3 (`NativeBridgeItf`) backed by
+   `GuestRuntime`, wired via `ro.dalvik.vm.native.bridge=libnb_olddog.so` in
+   `olddog-init.c`. **Implemented & tested.**
+
+

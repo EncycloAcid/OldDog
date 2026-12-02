@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -41,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.olddog.app.compat.CompatReport
@@ -49,6 +51,7 @@ import dev.olddog.app.compat.Finding
 import dev.olddog.app.compat.Severity
 import dev.olddog.app.compat.Verdict
 import dev.olddog.app.engine.EngineRoadmap
+import dev.olddog.app.repackage.ApkRepackager
 import dev.olddog.app.ui.CheckState
 import dev.olddog.app.ui.HomeViewModel
 
@@ -93,7 +96,7 @@ fun HomeScreen(vm: HomeViewModel) {
                         CheckState.Working -> Box(Modifier.fillMaxWidth().padding(32.dp), Alignment.Center) {
                             LoadingIndicator(Modifier.size(72.dp))
                         }
-                        is CheckState.Done -> ReportCard(s.report, onDismiss = vm::reset)
+                        is CheckState.Done -> ReportCard(s, vm)
                         is CheckState.Failed -> MessageCard("Couldn't read that file", s.message)
                     }
                 }
@@ -155,7 +158,9 @@ private fun IntroCard() {
 }
 
 @Composable
-private fun ReportCard(report: CompatReport, onDismiss: () -> Unit) {
+private fun ReportCard(state: CheckState.Done, vm: HomeViewModel) {
+    val context = LocalContext.current
+    val report = state.report
     val (title, container) = when (report.verdict) {
         Verdict.RUNS_NATIVELY -> "Should run on this phone" to MaterialTheme.colorScheme.tertiaryContainer
         Verdict.NEEDS_ENGINE -> "Needs OldDog's engine" to MaterialTheme.colorScheme.secondaryContainer
@@ -178,7 +183,36 @@ private fun ReportCard(report: CompatReport, onDismiss: () -> Unit) {
             )
             Text(title, style = MaterialTheme.typography.titleLarge)
             report.findings.forEach { FindingRow(it) }
-            TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) { Text("Done") }
+
+            state.repackaged?.let { res ->
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Patched APK ready:", style = MaterialTheme.typography.titleSmall)
+                    res.changes.forEach { change ->
+                        Text("• $change", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            state.repackageError?.let { err ->
+                Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Button(
+                    enabled = !state.repackaging && !f.isSplitOnly,
+                    onClick = {
+                        vm.repackageAndInstall { res ->
+                            context.startActivity(ApkRepackager.installIntent(context, res.outputApk))
+                        }
+                    },
+                ) {
+                    Text(if (state.repackaging) "Patching…" else "Patch & Install")
+                }
+                TextButton(onClick = vm::reset) { Text("Done") }
+            }
         }
     }
 }

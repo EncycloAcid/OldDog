@@ -18,10 +18,15 @@ add_library(olddog_translator STATIC
   src/runtime.cpp
   src/jni_bridge.cpp
 )
+set_target_properties(olddog_translator PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Guest rounding modes are applied with fesetround around single operations.
 set_source_files_properties(src/simd.cpp PROPERTIES COMPILE_OPTIONS "-frounding-math")
 target_include_directories(olddog_translator PUBLIC src)
 target_compile_options(olddog_translator PRIVATE -Wall -Wextra)
+
+add_library(nb_olddog SHARED src/native_bridge.cpp)
+target_link_libraries(nb_olddog PRIVATE olddog_translator)
+target_compile_options(nb_olddog PRIVATE -Wall -Wextra)
 
 add_executable(oldrun src/oldrun.cpp)
 target_link_libraries(oldrun PRIVATE olddog_translator)

@@ -27,6 +27,7 @@ data class RomListState(
 class RomViewModel(app: Application) : AndroidViewModel(app) {
     private val store = RomStore(app)
     private val verifying = mutableSetOf<String>()
+    private val unpacking = mutableSetOf<String>()
 
     private val _state = MutableStateFlow(RomListState())
     val state: StateFlow<RomListState> = _state.asStateFlow()
@@ -49,7 +50,13 @@ class RomViewModel(app: Application) : AndroidViewModel(app) {
             val s = store.state(rom)
             // A finished download with a checksum gets hashed once, in the background.
             if (s is RomState.Verifying && s.done == 0L && verifying.add(rom.id)) startVerify(rom)
-            rom.id to (_state.value.states[rom.id].takeIf { it is RomState.Verifying && rom.id in verifying } ?: s)
+            val prev = _state.value.states[rom.id]
+            val active = when {
+                prev is RomState.Verifying && rom.id in verifying -> prev
+                prev is RomState.Unpacking && rom.id in unpacking -> prev
+                else -> s
+            }
+            rom.id to active
         }
         _state.update { it.copy(custom = custom, states = states, bytesFree = store.bytesFree()) }
     }
@@ -60,6 +67,29 @@ class RomViewModel(app: Application) : AndroidViewModel(app) {
         }
         verifying.remove(rom.id)
         _state.update { it.copy(states = it.states + (rom.id to result)) }
+    }
+
+    /** Unpacks the ROM into a container rootfs if needed, then invokes [onLaunch] with the rootfs dir. */
+    fun boot(rom: RomEntry, onLaunch: (java.io.File) -> Unit) {
+        if (!unpacking.add(rom.id)) return
+        viewModelScope.launch {
+            try {
+                val rootfs = store.unpack(rom) { stage, done, total ->
+                    _state.update { it.copy(states = it.states + (rom.id to RomState.Unpacking(stage, done, total))) }
+                }
+                unpacking.remove(rom.id)
+                refresh()
+                onLaunch(rootfs)
+            } catch (t: Throwable) {
+                unpacking.remove(rom.id)
+                _state.update {
+                    it.copy(
+                        message = "Failed to unpack ${rom.name}: ${t.message}",
+                        states = it.states + (rom.id to store.state(rom)),
+                    )
+                }
+            }
+        }
     }
 
     fun download(rom: RomEntry) {
