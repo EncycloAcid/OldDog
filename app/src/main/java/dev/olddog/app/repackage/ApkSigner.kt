@@ -69,7 +69,9 @@ object ApkSigner {
         val eocdOff = findEocdOffset(allBytes)
         require(eocdOff >= 0) { "Invalid ZIP: EOCD not found" }
 
-        val eocdBb = ByteBuffer.wrap(allBytes, eocdOff, allBytes.size - eocdOff).order(ByteOrder.LITTLE_ENDIAN)
+        val eocdBb = ByteBuffer.wrap(allBytes, eocdOff, allBytes.size - eocdOff)
+            .slice()
+            .order(ByteOrder.LITTLE_ENDIAN)
         val cdSize = eocdBb.getInt(12)
         val cdOff = eocdBb.getInt(16)
         require(cdOff >= 0 && cdOff + cdSize <= eocdOff) { "Invalid ZIP Central Directory bounds" }
